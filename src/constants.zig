@@ -21,13 +21,14 @@ pub const min_password_length: u8 = 12;
 /// RSV(2) + FRAG(1) + ATYP(1) + DST.ADDR(4) + DST.PORT(2) + DATA(0)
 pub const minimum_client_udp_message_size: u8 = 2 + 1 + 1 + 4 + 2 + 0;
 
+// NOTE: Domain names are not used in the socks5 UDP message header.
+pub const minimum_udp_message_header_size: u8 = 2 + 1 + 1 + 4 + 2;
+pub const maximum_udp_message_header_size: u8 = 2 + 1 + 1 + 16 + 2;
+
 // Userspace buffer which we use to receive and send data.
 // There are exactly total_buffers_count(max_clients_count, max_udp_destinations)
-// of these available for the application to use.
-pub const max_buffer_size: usize = 65_536; // 64 kib per client should be more than enough.
-
-/// NOTE: Be aware that each connection to a target server requires an upfront `udp_message_max_size` buffer allocation.
-pub const max_destination_connections_per_udp_association: u8 = 32;
+// of these available for the application to use. For UDP, we split this into `max_destination_connections_per_udp_association` segments.
+pub const total_buffer_size: usize = 65_536; // 64 kib per client should be more than enough.
 
 /// Used to compute the auth method negotiation deadline after the client joins.
 /// Deadline is computed relative to when the client connection was established.
@@ -50,4 +51,5 @@ comptime {
     assert(max_credentials_method_sub_negotiation_deadline_sec < max_command_negotiation_deadline_sec);
     assert(max_command_negotiation_deadline_sec < max_connect_deadline_sec);
     assert(min_password_length >= 12);
+    assert(total_buffer_size == 1 << 16);
 }

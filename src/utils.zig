@@ -4,6 +4,12 @@ const linux = std.os.linux;
 const assert = std.debug.assert;
 const panic = std.debug.panic;
 
+pub fn get_slice_item_ptr_index(comptime T: type, slice: []const T, element_ptr: *const T) usize {
+    for (0..slice.len, slice) |i, *ptr| {
+        if (ptr == element_ptr) return i;
+    } else unreachable;
+}
+
 /// Used for documentation but can be used in testing to test both branches.
 pub fn maybe(ok: bool) void {
     assert(ok or !ok);
@@ -24,18 +30,21 @@ pub fn clock_gettime(clock_type: linux.clockid_t) !linux.timespec {
 /// The upper bound memory required to run the proxy.
 /// To do this, we need to measure this against the UDP associate
 /// command which is what consumes the most amount of memory.
-pub fn total_buffers_count(
-    max_clients_count: u16,
-    max_udp_destinations: u8,
-) usize {
+pub fn total_buffers_count(max_clients_count: u16) usize {
     assert(max_clients_count > 0);
-    assert(max_udp_destinations > 0);
     var total: usize = 0;
-    total += 1; // client tcp connection to the proxy. (this doesn't need its own 64kb, but whatever, it's no big deal. ram is cheap h a h...)
-    total += 1; // client udp connection to the proxy.
-    total += max_udp_destinations; // proxy udp connections to destinations.
-    total *= max_clients_count;
-    return total;
+    total += 1; // client_tcp_ctrl_plane
+    total += 1; // client_udp_data_plane
+    total += 1; // servers_udp_data_plane
+    return total * max_clients_count;
+}
+
+/// Each client will have N amount of inflight_operations where N refers
+/// to max_udp_destinations. The same thing applies for the servers.
+///
+/// We compute the most amount of inflight_operation struct we'll need to run the proxy.
+pub fn max_inflight_operations(max_clients_count: u16, max_udp_destinations: u16) u32 {
+    return @as(u32, max_clients_count) * (@as(u32, max_udp_destinations) * 2);
 }
 
 pub fn setup_signalfd(signals: []const linux.SIG) !linux.fd_t {
@@ -60,6 +69,7 @@ pub const Time = struct {
         if (timespec < time.monotonic_guard) {
             panic("monotonic clock went backward: {any} < {any}", .{ timespec, time.monotonic_guard });
         }
+        time.monotonic_guard = timespec;
         return timespec;
     }
 

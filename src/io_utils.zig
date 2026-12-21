@@ -61,13 +61,6 @@ pub fn io_uring_error(res: i32) OsError {
     return errno_as_error(errno_enum);
 }
 
-pub fn get_address_length(ip_address: *const IP_Address) linux.socklen_t {
-    return switch (ip_address.*) {
-        .ip4 => @sizeOf(linux.sockaddr.in),
-        .ip6 => @sizeOf(linux.sockaddr.in6),
-    };
-}
-
 pub fn get_peer_name(socket: linux.fd_t, comptime T: enum { ipv4, ipv6 }) if (T == .ipv4) posix.sockaddr.in else posix.sockaddr.in6 {
     assert(socket > 2);
     var address = switch (T) {

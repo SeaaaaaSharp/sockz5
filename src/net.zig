@@ -22,7 +22,7 @@ pub fn setup_server_socket(address: IP_Address, listen_backlog: u32, defer_accep
         return errno_as_error(linux.errno(socket_fd_result));
     }
     const server_socket: linux.fd_t = @intCast(socket_fd_result);
-    errdefer _ = linux.close(server_socket);
+    errdefer close_socket(server_socket);
     assert(server_socket > 2);
 
     try posix.setsockopt(server_socket, linux.SOL.SOCKET, linux.SO.REUSEADDR, &std.mem.toBytes(@as(c_int, 1)));
@@ -46,22 +46,6 @@ pub fn setup_server_socket(address: IP_Address, listen_backlog: u32, defer_accep
     return server_socket;
 }
 
-/// Takes a cqe.res, returns the corresponding errno as an error.
-pub fn io_uring_error(res: i32) OsError {
-    assert(res < 0);
-    const errno: i32 = -res;
-    const errno_enum: linux.E = @enumFromInt(errno);
-    return errno_as_error(errno_enum);
-}
-
-pub fn get_address_length(ip_address: *const IP_Address) linux.socketlen_t {
-    return switch (ip_address.*) {
-        .ipv4 => @sizeOf(linux.sockaddr.in),
-        .ipv6 => @sizeOf(linux.sockaddr.in6),
-        else => unreachable,
-    };
-}
-
 pub fn get_peer_name(socket: linux.fd_t, comptime T: enum { ipv4, ipv6 }) if (T == .ipv4) posix.sockaddr.in else posix.sockaddr.in6 {
     assert(socket > 2);
     var address = switch (T) {
@@ -82,6 +66,25 @@ pub fn get_peer_name(socket: linux.fd_t, comptime T: enum { ipv4, ipv6 }) if (T 
 
     assert(addrlen == @sizeOf(@TypeOf(address)));
     return address;
+}
+
+pub fn ipv6_from_ipv4(addr: u32) u128 {
+    return 0xFFFF_00_00_00_00 | @as(u128, addr);
+}
+
+pub fn is_ipv4_compatible(addr: u128) bool {
+    return (addr >> 32) == 0 and (addr > 1);
+}
+
+pub fn is_ipv4_mapped(addr: u128) bool {
+    const mask = 0xFFFF;
+    return ((addr >> 32) == mask);
+}
+
+pub fn unmap_ipv4_mapped_ipv6(addr: u128) u32 {
+    assert(is_ipv4_mapped(addr));
+    const mask = 0xFFFF_00_00_00_00;
+    return @intCast(addr ^ mask);
 }
 
 pub fn is_private_ipv4_address(ip: u32) bool {
@@ -133,3 +136,151 @@ pub fn address_size_from_posix_address(posix_address: *const PosixAddress) u32 {
         else => unreachable,
     };
 }
+
+pub fn equal_posix_addresses(a: *const PosixAddress, b: *const PosixAddress) bool {
+    if (!same_address(a, b)) return false;
+    return a.in.port == a.in.port;
+}
+
+// Returns true when both ips match. Doesn't include port in the check.
+pub fn same_address(a: *const PosixAddress, b: *const PosixAddress) bool {
+    if (a.any.family != b.any.family) return false;
+    return switch (a.any.family) {
+        linux.AF.INET => a.in.addr == b.in.addr,
+        linux.AF.INET6 => std.mem.eql(u8, &a.in6.addr, &b.in6.addr),
+        else => unreachable,
+    };
+}
+
+pub fn connect_socket(socket: linux.fd_t, posix_address: PosixAddress) OsError!void {
+    assert(socket > 2);
+    const connect_result = switch (posix_address.any.family) {
+        linux.AF.INET => linux.connect(socket, &posix_address.any, @sizeOf(linux.sockaddr.in)),
+        linux.AF.INET6 => linux.connect(socket, &posix_address.any, @sizeOf(linux.sockaddr.in6)),
+        else => unreachable,
+    };
+    if (linux.errno(connect_result) != .SUCCESS) {
+        return errno_as_error(linux.errno(connect_result));
+    }
+}
+
+pub fn create_socket(family: enum { ipv4, ipv6 }, protocol: enum { tcp, udp }) OsError!linux.fd_t {
+    const address_family: u32 = switch (family) {
+        .ipv4 => linux.AF.INET,
+        .ipv6 => linux.AF.INET6,
+    };
+    const socket_type: u32 = switch (protocol) {
+        .tcp => linux.SOCK.STREAM,
+        .udp => linux.SOCK.DGRAM,
+    };
+    const socket_fd_result = linux.socket(address_family, socket_type, 0);
+    if (linux.errno(socket_fd_result) != .SUCCESS) {
+        return errno_as_error(linux.errno(socket_fd_result));
+    }
+    const socket: linux.fd_t = @intCast(socket_fd_result);
+    assert(socket > 2);
+    return socket;
+}
+
+pub fn close_socket(socket: linux.fd_t) void {
+    assert(socket > 2);
+    const close_result = linux.errno(linux.close(socket));
+    assert(close_result == .SUCCESS or close_result == .INTR);
+}
+
+pub fn bind_socket(socket: linux.fd_t, ip_address: *const IP_Address) OsError!void {
+    assert(socket > 2);
+    var posix_address: PosixAddress = undefined;
+    _ = address_to_posix(ip_address, &posix_address);
+    return bind_socket2(socket, &posix_address);
+}
+
+pub fn bind_socket2(socket: linux.fd_t, posix_address: *const PosixAddress) OsError!void {
+    assert(socket > 2);
+    const address_len: linux.socklen_t = switch (posix_address.any.family) {
+        linux.AF.INET => @sizeOf(linux.sockaddr.in),
+        linux.AF.INET6 => @sizeOf(linux.sockaddr.in6),
+        else => unreachable,
+    };
+    const bind_result = linux.bind(socket, &posix_address.any, address_len);
+    if (linux.errno(bind_result) != .SUCCESS) {
+        return errno_as_error(linux.errno(bind_result));
+    }
+}
+
+/// Returns the local socket's port as little endian.
+pub fn get_socket_port(socket: linux.fd_t) OsError!u16 {
+    assert(socket > 2);
+    var bind_address: PosixAddress = undefined;
+    var address_len: linux.socklen_t = @sizeOf(linux.sockaddr.in6);
+    const sockname_result = linux.getsockname(socket, &bind_address.any, &address_len);
+    if (linux.errno(sockname_result) != .SUCCESS) {
+        return errno_as_error(linux.errno(sockname_result));
+    }
+    return std.mem.bigToNative(u16, bind_address.in.port); // This is a legal access.
+}
+
+pub fn setsockopt(socket: linux.fd_t, level: i32, option_name: u32, option_value: []const u8) OsError!void {
+    assert(socket > 2);
+    const setsocket_result = linux.setsockopt(socket, level, option_name, option_value.ptr, @intCast(option_value.len));
+    if (linux.errno(setsocket_result) != .SUCCESS) {
+        return errno_as_error(linux.errno(setsocket_result));
+    }
+}
+
+pub fn posix_address_size(posix_address: *const PosixAddress) u8 {
+    return switch (posix_address.any.family) {
+        linux.AF.INET => @sizeOf(linux.sockaddr.in),
+        linux.AF.INET6 => @sizeOf(linux.sockaddr.in6),
+        else => unreachable,
+    };
+}
+
+pub const cmsg_align = @sizeOf(c_long);
+
+/// Taken from zig 0.17
+/// Utility Functions for interacting with POSIX socket control messages.
+/// See also https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/sys_socket.h.html
+pub const cmsg = struct {
+    const cmsghdr = linux.cmsghdr;
+
+    /// Equivalent to `CMSG_SPACE` in C.
+    pub fn space(data_len: usize) usize {
+        return std.mem.alignForward(usize, @sizeOf(cmsghdr), cmsg_align) +
+            std.mem.alignForward(usize, data_len, cmsg_align);
+    }
+
+    /// Equivalent to `CMSG_LEN` in C.
+    pub fn len(data_len: @FieldType(cmsghdr, "len")) @TypeOf(data_len) {
+        return std.mem.alignForward(@TypeOf(data_len), @sizeOf(cmsghdr), cmsg_align) + data_len;
+    }
+
+    /// Equivalent to `CMSG_DATA` in C.
+    pub fn data(header: *align(cmsg_align) cmsghdr) []align(cmsg_align) u8 {
+        const bytes: [*]u8 = @ptrCast(header);
+        return @alignCast(bytes[0..header.len][std.mem.alignForward(usize, @sizeOf(cmsghdr), cmsg_align)..]);
+    }
+
+    /// Equivalent to `CMSG_FIRSTHDR` and `CMSG_NXTHDR` in C.
+    pub const ControlMessageIterator = struct {
+        control: []align(cmsg_align) u8,
+
+        pub const Message = struct {
+            header: *align(cmsg_align) cmsghdr,
+            data: []align(cmsg_align) u8,
+        };
+
+        pub fn next(it: *ControlMessageIterator) ?Message {
+            if (it.control.len < @sizeOf(cmsghdr)) return null;
+            const header: *align(cmsg_align) cmsghdr = @ptrCast(it.control.ptr);
+            if (it.control.len < header.len) return null;
+            const next_header = std.mem.alignForward(usize, header.len, cmsg_align);
+            if (it.control.len < next_header) {
+                it.control = &.{};
+            } else {
+                it.control = @alignCast(it.control[next_header..]);
+            }
+            return .{ .header = header, .data = data(header) };
+        }
+    };
+};

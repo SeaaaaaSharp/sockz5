@@ -20,4 +20,14 @@ Designed with these ideas in mind:
 - [x] `NO AUTH` method support.
 - [x] `CONNECT` command support.
 - [ ] credentials (pwd) method authentication.
-- [ ] `UDP ASSOCIATE` command support.
+- [x] `UDP ASSOCIATE` command support.
+- [ ] DNS.
+
+## TODO:
+- [ ] Add unit file.
+- [ ] Write test client.
+- [ ] JSON configuration.
+
+```console
+zig build run
+```

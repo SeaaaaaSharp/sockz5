@@ -104,7 +104,6 @@ const CommandRequest = struct {
     /// NOTE: The DST.PORT can be 0 for a few reasons:
     /// 1) UDP associate according to the RFC itself.
     /// 2) XMPP bytestreams. See: https://xmpp.org/extensions/xep-0065.html#direct-proto-establish
-    /// TODO: document other use cases for port number 0.
     destination_address: union(enum(u1)) {
         posix_address: PosixAddress,
         domain_name: struct {
@@ -191,7 +190,7 @@ fn parse_command_negotiation_request(buffer: []const u8) CommandNegotiationError
     const reserved_byte = reader.takeInt(u8, .native) catch unreachable;
     if (reserved_byte != 0) return error.InvalidReservedByte;
 
-    const address_type_int = reader.takeInt(u8, .native) catch unreachable;
+    const address_type_int = reader.takeByte() catch unreachable;
     const address_type = AddressType.from_int(address_type_int) orelse return error.InvalidAddressType;
 
     switch (address_type) {
@@ -205,6 +204,7 @@ fn parse_command_negotiation_request(buffer: []const u8) CommandNegotiationError
             // NOTE: In reality port 0 is both a legitimate source and destination, however, it requires bypassing
             // the linux tcp/ip stack and reimplementing it yourself in userspace using raw(7).
             // Check here for more info: https://www.cyber-threat-intelligence.com/publications/IFIPNetworking-2019-port0.pdf
+            // Or here: https://acid.vegas/blog/the-port-that-does-not-exist/
             const port = reader.takeInt(u16, .big) catch return error.NotEnoughBytes;
             if (command != .udp_associate and port == 0) return error.InvalidPort;
 
@@ -222,7 +222,7 @@ fn parse_command_negotiation_request(buffer: []const u8) CommandNegotiationError
         .ipv4 => {
             const ip = reader.takeInt(u32, .big) catch return error.NotEnoughBytes;
             const port = reader.takeInt(u16, .big) catch return error.NotEnoughBytes;
-            if (port == 0) return error.InvalidPort;
+            if (command != .udp_associate and port == 0) return error.InvalidPort;
 
             if (reader.bufferedLen() != 0) return error.TooManyBytes;
             return CommandRequest{
@@ -238,7 +238,7 @@ fn parse_command_negotiation_request(buffer: []const u8) CommandNegotiationError
         .ipv6 => {
             const ip: *[16]u8 = reader.takeArray(16) catch return error.NotEnoughBytes;
             const port = reader.takeInt(u16, .big) catch return error.NotEnoughBytes;
-            if (port == 0) return error.InvalidPort;
+            if (command != .udp_associate and port == 0) return error.InvalidPort;
 
             if (reader.bufferedLen() != 0) return error.TooManyBytes;
             return CommandRequest{
@@ -391,7 +391,7 @@ fn parse_and_validate_credentials_sub_negotiation_request(buffer: []const u8) Cr
 
 const available_auth_methods = [_]AuthMethod{.none};
 
-const available_commands = [_]Command{.connect};
+const available_commands = [_]Command{ .connect, .udp_associate };
 
 const Command = enum(u8) {
     none = 0,
@@ -473,6 +473,64 @@ pub fn build_command_success_reply(
     };
 }
 
+pub fn serialize_udp_associate_success_reply(buffer: []u8, bind_address: *const IP_Address, bind_port: u16) usize {
+    assert(buffer.len >= command_negotiation_success_ipv6_reply_message_size);
+
+    var posix_address: PosixAddress = undefined;
+    _ = address_to_posix(bind_address, &posix_address);
+
+    var w: IO.Writer = .fixed(buffer);
+    const reserved_byte: u8 = 0;
+    w.writeByte(constants.socks_version) catch unreachable;
+    w.writeByte(@intFromEnum(Reply.success)) catch unreachable;
+    w.writeByte(reserved_byte) catch unreachable;
+    // +----+-----+-------+------+----------+----------+
+    // |VER | REP |  RSV  | ATYP | BND.ADDR | BND.PORT |
+    // +----+-----+-------+------+----------+----------+
+    // | X  |  X  | X'00' |  1   | Variable |    2     |
+    // +----+-----+-------+------+----------+----------+
+    switch (bind_address.*) {
+        .ip4 => {
+            // sockaddr_in.addr / sockaddr_in.port are encoded as big endian,
+            // we simply use .native to write their bytes to the buffer.
+            w.writeByte(@intFromEnum(AddressType.ipv4)) catch unreachable;
+            w.writeAll(&std.mem.toBytes(posix_address.in.addr)) catch unreachable;
+        },
+        .ip6 => {
+            w.writeByte(@intFromEnum(AddressType.ipv6)) catch unreachable;
+            w.writeAll(&posix_address.in6.addr) catch unreachable;
+        },
+    }
+    w.writeInt(u16, bind_port, .big) catch unreachable;
+    return w.end;
+}
+
+/// The address and port are expected to be in native byte order.
+/// The address may be ipv4 mapped ipv6.
+pub fn serialize_udp_message_header(buffer: []u8, address: u128, port: u16) usize {
+    assert(buffer.len >= constants.maximum_udp_message_header_size);
+    var w: IO.Writer = .fixed(buffer);
+
+    const reserved: u16 = 0;
+    const fragment_number: u8 = 0; // Never fragment.
+    w.writeInt(u16, reserved, .big) catch unreachable;
+    w.writeByte(fragment_number) catch unreachable;
+
+    const is_ipv4_mapped_ipv6_address = net.is_ipv4_mapped(address);
+    if (is_ipv4_mapped_ipv6_address) {
+        w.writeByte(@intFromEnum(AddressType.ipv4)) catch unreachable;
+        w.writeInt(u32, net.unmap_ipv4_mapped_ipv6(address), .big) catch unreachable;
+    } else {
+        w.writeByte(@intFromEnum(AddressType.ipv6)) catch unreachable;
+        w.writeInt(u128, address, .big) catch unreachable;
+    }
+    w.writeInt(u16, port, .big) catch unreachable;
+
+    const header_size = w.end;
+    assert(header_size == constants.minimum_udp_message_header_size or header_size == constants.maximum_udp_message_header_size);
+    return header_size;
+}
+
 const failure_replies: [9][command_negotiation_failure_reply_message_size]u8 = .{
     undefined, // no build_commmand_failure_reply(.success)
     build_commmand_failure_reply(.socks_server_failure),
@@ -488,9 +546,7 @@ const failure_replies: [9][command_negotiation_failure_reply_message_size]u8 = .
 comptime {
     assert(builtin.os.tag == .linux);
 
-    if (builtin.mode != .Debug) // Useful when experimenting locally.
-        assert(std.mem.findScalar(AuthMethod, &available_auth_methods, .none) == null);
-
+    assert(available_auth_methods.len > 0);
     assert(std.mem.findScalar(AuthMethod, &available_auth_methods, .tls) == null);
 
     // It makes no sense for the `.unacceptable` method to be in the available_auth_methods.
@@ -569,10 +625,61 @@ const Operation = union(enum) {
     shutdown: struct {
         socket: linux.fd_t,
     },
+    recvmsg: struct {
+        // We take in a pointer to the socket to be able to compute the pointer of the UdpConnection.
+        socket: *linux.fd_t,
+        buffer: []u8,
+        flags: u32,
+
+        /// We use this to store the address+port that the client will be using
+        /// to send us its first udp message. The address must be the same as
+        /// the one that it used to connect over tcp, while the port can be different.
+        ///
+        /// TODO: connect to this address in exactly one handler.
+        remote_address: PosixAddress,
+
+        iovec: posix.iovec,
+        msghdr: linux.msghdr,
+    },
+    /// Used on the servers facing dual-stack socket by the client.
+    /// Since this socket is bound to a wildcard address, we must specify the source addres per udp message.
+    /// If only we could bind to both an ipv4 and ipv6!
+    sendmsg_with_src: struct {
+        const cmsg_pktinfo_buffer_size = net.cmsg.space(@sizeOf(linux.in6_pktinfo));
+
+        flags: u32,
+        socket: *linux.fd_t,
+
+        cmsg_buffer: [cmsg_pktinfo_buffer_size]u8 align(net.cmsg_align),
+
+        iovec: posix.iovec_const,
+        msghdr: linux.msghdr_const,
+
+        source_address: PosixAddress,
+        destination_address: PosixAddress,
+    },
+    /// Used on the client facing udp socket by the servers.
+    /// The 2 iovecs are used due to the udp_associate header
+    /// which must be computed after receiving a server's message.
+    sendmsg: struct {
+        socket: *linux.fd_t,
+        flags: u32,
+        destination_address: PosixAddress,
+        msghdr: linux.msghdr_const, // Contains the buffers_count with invariant (buffers_count > 0 and buffers_count <= sendmsg.iov.len)
+        iov: [2]posix.iovec,
+    },
     cancel_all_requests: void,
     /// Its sole purpose is to coordinate safe session teardown and requests cancelation during proxy shutdown.
     /// TODO: change name to something more appropriate like final_op.
+    /// TODO: Review whether prep_cancel(&peer.inflight_operation) can be used for connect_session shutdown.
     nop: void,
+    log_state: struct {
+        ts: linux.kernel_timespec,
+    },
+    cancel_fd: struct {
+        fd: linux.fd_t,
+        flags: u32,
+    },
 };
 
 /// NOTE: The connection is responsible for setting its own state.
@@ -601,12 +708,6 @@ const ConnectionState = union(enum) {
     /// 1) When receiving the command request bytes
     /// 2) When sending the command request bytes
     command_negotiation: u9,
-
-    // /// The next state after `command_negotiation`. This will contain the same amount of bytes as `command_negotiation`.
-    // NOTE: turns out i don't need this.
-    // connecting_to_server: u9,
-
-    awaiting_udp_message,
 
     /// TODO: Figure out if connection_to_server should be its own state
     /// or if it should simply stay as part of the command negotiation.
@@ -645,7 +746,7 @@ const Connection = struct {
 
     /// When querying for the ipv4 mapping of a domain name the first 4kb
     /// will used to hold the UDP reply from the resolver.
-    buffer_ptr: *[constants.max_buffer_size]u8,
+    buffer_ptr: *[constants.total_buffer_size]u8,
 
     /// NOTE: Realtime clock is unreliable, and monotonic can still go backwards.
     ///
@@ -680,8 +781,8 @@ const Connection = struct {
 
     pub fn port(connection: *const Connection) u16 {
         return switch (connection.remote_address.any.family) {
-            linux.AF.INET => connection.remote_address.in.port,
-            linux.AF.INET6 => connection.remote_address.in6.port,
+            linux.AF.INET => std.mem.bigToNative(u16, connection.remote_address.in.port),
+            linux.AF.INET6 => std.mem.bigToNative(u16, connection.remote_address.in6.port),
             else => unreachable,
         };
     }
@@ -696,14 +797,186 @@ const Connection = struct {
 
 const SessionId = u128;
 
-const ClientUDPConnection = struct {
-    connection: Connection,
-    inflight_sends: std.ArrayListUnmanaged(Operation),
+const UdpConnection = struct {
+    /// Although this field is named "kind". It is also used to signal the terminating state.
+    kind: union(enum(u2)) {
+        /// We expect the client to use the same ip address that it used for making
+        /// the tcp connection to the proxy. So we only store the remote_port.
+        /// Source port 0 is valid in the UDP path.
+        client: u16,
 
-    pub fn init(max_udp_destinations: u8, allocator: Allocator) Allocator.Error!ClientUDPConnection {
-        assert(max_udp_destinations > 0);
-        _ = &allocator;
+        servers: u16,
+
+        terminating_client,
+        terminating_servers,
+    },
+
+    socket: linux.fd_t,
+    remote_address: ?PosixAddress,
+
+    /// Used to coordinate shutdown.
+    /// Invariant: inflight_operations_ref_count <= max_udp_destinations.
+    inflight_operations_ref_count: u16 = 0,
+
+    buffer_ptr: *[constants.total_buffer_size]u8,
+
+    traffic_stats: struct {
+        bytes_in: u64 = 0,
+        bytes_out: u64 = 0,
+    },
+
+    session_id: SessionId,
+
+    // Invariant: inflight_operations.len == max_udp_destinations
+    inflight_operations: []Operation,
+};
+
+const UdpMessageError = error{
+    InvalidReservedBytes,
+    InvalidAddressType,
+    InvalidAddressFormat,
+    InvalidDomainName,
+    InvalidPort,
+    NotEnoughBytes,
+};
+
+const UdpMessage = struct {
+    /// NOTE: Both the port and the address are stored
+    /// in native byte order. So they must be converted
+    /// to network byte order when used in PosixAddress.
+    port: u16,
+    address: union(enum(u1)) {
+        ipv4: u32,
+        ipv6: u128,
+    },
+    data: []u8,
+
+    pub fn destination_address(udp_message: *const UdpMessage) PosixAddress {
+        switch (udp_message.address) {
+            .ipv4 => {
+                return PosixAddress{ .in = .{
+                    .port = std.mem.nativeToBig(u16, udp_message.port),
+                    .addr = std.mem.nativeToBig(u32, udp_message.address.ipv4),
+                }, };
+            },
+            .ipv6 => {
+                return PosixAddress{ .in6 = .{
+                    .flowinfo = 0,
+                    .scope_id = 0,
+                    .port = std.mem.nativeToBig(u16, udp_message.port),
+                    .addr = std.mem.toBytes(std.mem.nativeToBig(u128, udp_message.address.ipv6)),
+                } };
+            },
+        }
     }
+
+    pub fn init(buffer: []const u8) UdpMessageError!UdpMessage {
+        if (buffer.len < constants.minimum_udp_message_header_size) return error.NotEnoughBytes;
+        var reader: IO.Reader = .fixed(buffer);
+        const reserved = reader.takeInt(u16, .native) catch unreachable;
+        _ = reserved;
+
+        const fragment_number = reader.takeByte() catch unreachable;
+        _ = fragment_number; // Fragmentation is not implemented.
+
+        const address_type_int = reader.takeByte() catch unreachable;
+        const address_type = AddressType.from_int(address_type_int) orelse return error.InvalidAddressType;
+
+        const address: union(enum(u1)) { ipv4: u32, ipv6: u128 } =
+            switch (address_type) {
+                .ipv4 => .{ .ipv4 = reader.takeInt(u32, .big) catch return error.NotEnoughBytes },
+                .ipv6 => .{ .ipv6 = reader.takeInt(u128, .big) catch return error.NotEnoughBytes },
+                .domain_name => return error.InvalidAddressType,
+            };
+
+        // Prevent these from being used since we rely on them for
+        // mapping purposes when converting from ipv4 to ipv6.
+        // TODO: Move this to the proxy to filter forbidden destinations.
+        if (address == .ipv6) {
+            if (net.is_ipv4_mapped(address.ipv6) or net.is_ipv4_compatible(address.ipv6))
+                return error.InvalidAddressFormat;
+        }
+
+        const port = reader.takeInt(u16, .big) catch return error.NotEnoughBytes;
+        if (port == 0) return error.InvalidPort;
+
+        const data = reader.buffered();
+        maybe(data.len == 0);
+
+        return UdpMessage{
+            .port = port,
+            .address = switch (address) {
+                .ipv4 => |addr| .{ .ipv4 = addr },
+                .ipv6 => |addr| .{ .ipv6 = addr },
+            },
+            .data = data,
+        };
+    }
+};
+
+/// * client_udp_socket: IPv4 only traffic, which gets sent to either IPv4 or IPv6 remotes.
+/// * servers_udp_socket: should be able to send/recv both IPv4 and IPv6 traffic.
+///
+/// * client_udp_socket will be bound to the IPv4 Address.
+/// * NOTE: *_bind_port will be in native endian byte order.
+const UdpAssociateSockets = struct {
+    client_udp_socket_bind_port: u16,
+    servers_udp_socket_bind_port: u16,
+
+    client_udp_socket: linux.fd_t,
+    servers_udp_socket: linux.fd_t,
+};
+
+const wildcard_address = IP_Address.parse("::", 0) catch unreachable;
+
+fn create_sockets_for_udp_associate(proxy_ip_address: *const IP_Address) OsError!UdpAssociateSockets {
+    // NOTE: We must later connect(2) this socket to set the remote's address (we don't know the client's port yet).
+    // We do this later since we assume the client is behind a NAT (even if it isn't)
+    // and we don't trust its supplied ip/port in the request to be the one it'll use.
+    // Even the port number can be NATd. So clients must send this ip/port combination set to all zeroes.
+    const client_udp_socket: linux.fd_t = try switch (proxy_ip_address.*) {
+        .ip4 => net.create_socket(.ipv4, .udp),
+        .ip6 => net.create_socket(.ipv6, .udp),
+    };
+    errdefer net.close_socket(client_udp_socket);
+
+    var bind_address: IP_Address = proxy_ip_address.*;
+    bind_address.setPort(0);
+    try net.bind_socket(client_udp_socket, &bind_address);
+
+    // NOTE: bind(2) on linux does not allow for port 0 to be bound to.
+    // If no port other than 0 is available, then bind_socket above would've failed.
+    const client_udp_socket_bind_port: u16 = try net.get_socket_port(client_udp_socket);
+    assert(client_udp_socket_bind_port != 0);
+
+    // NOTE: We allow the client to target both ipv4 and ipv6 remotes.
+    // So we make the servers' socket dual-stack. However, this socket
+    // can't be bound to an ipv6 address as doing so prevents sending ipv4 traffic.
+    //
+    // NOTE: Make sure net.ipv6.bindv6only is set to false.
+    const servers_udp_socket = try net.create_socket(.ipv6, .udp);
+    errdefer net.close_socket(servers_udp_socket);
+
+    const restrict_traffic_to_ipv6: c_int = @intFromBool(false);
+    try net.setsockopt(servers_udp_socket, linux.IPPROTO.IPV6, linux.IPV6.V6ONLY, &std.mem.toBytes(restrict_traffic_to_ipv6));
+
+    try net.bind_socket(servers_udp_socket, &wildcard_address);
+    const servers_udp_socket_bind_port: u16 = try net.get_socket_port(servers_udp_socket);
+    assert(servers_udp_socket_bind_port != 0);
+
+    return UdpAssociateSockets{
+        .client_udp_socket = client_udp_socket,
+        .servers_udp_socket = servers_udp_socket,
+        .client_udp_socket_bind_port = client_udp_socket_bind_port,
+        .servers_udp_socket_bind_port = servers_udp_socket_bind_port,
+    };
+}
+
+const ServerActivity = struct {
+    port: u16,
+    timestamp_ns: u64,
+    // Stored in native byte order.
+    address: u128,
 };
 
 const Session = union(enum(u1)) {
@@ -712,9 +985,82 @@ const Session = union(enum(u1)) {
         server_tcp_data_plane: Connection,
     },
     udp_associate: struct {
-        client_udp_data_plane: Connection,
+        const Self = @This();
+
         client_tcp_control_plane: Connection,
-        udp_destinations: std.ArrayListUnmanaged(Connection), // max_udp_destinations is known at runtime.
+
+        client_udp_data_plane: UdpConnection,
+        servers_udp_data_plane: UdpConnection,
+
+        /// Stores the ipv4 mapped ipv6 addresses of the servers (including port numbers) alongside the last activity timestamp.
+        ///
+        /// When a message comes in from the client we attempt to append to the list and if this fails,
+        /// look for the least active address+port combination to kick from the list and replace with the new address.
+        ///
+        /// When a message comes in from a server, we make sure that it's coming from one which exists in this ArrayList
+        /// and update its last activity accordingly, if it doesn't exist then it's safe to drop the message.
+        ///
+        /// The cache is never flushed once it is full, only individual elements are replaced with newer ones.
+        ///
+        /// We can tell whether the client has made its first request by checking that the length of the cache is greater than 0.
+        ///
+        /// TLDR: an LRU cache.
+        ///
+        /// NOTE: I plan on having only a handful of destinations, so the usage of an ArrayList should be enough.
+        ///
+        /// Invariant: servers_activity.len <= max_udp_destinations.
+        servers_activity: std.ArrayListUnmanaged(ServerActivity),
+
+        /// Attempts to update the server's activity if it already exists, else adds it.
+        ///
+        /// Must be used when receiving data from client.
+        ///
+        /// Returns true if server was updated.
+        pub fn update_or_add_server_activity(self: *Self, most_recent_server_activity: *const ServerActivity) bool {
+            const was_updated = self.update_server_activity(most_recent_server_activity);
+            if (was_updated) {
+                return true;
+            }
+            self.servers_activity.appendBounded(most_recent_server_activity.*) catch {
+                self.find_least_active_server().* = most_recent_server_activity.*;
+            };
+            return false;
+        }
+
+        /// Must be used when receiving data from the server.
+        ///
+        /// Returns true if the destination server was updated.
+        pub fn update_server_activity(self: *Self, most_recent_server_activity: *const ServerActivity) bool {
+            if (self.find_server_activity_for_destination(most_recent_server_activity)) |server_activity| {
+                assert(server_activity.timestamp_ns <= most_recent_server_activity.timestamp_ns);
+                server_activity.* = most_recent_server_activity.*;
+                return true;
+            }
+            return false;
+        }
+
+        /// Returns a pointer to a server activity within the ArrayList if both the activity.address and activity.port match else null.
+        pub fn find_server_activity_for_destination(self: *Self, activity: *const ServerActivity) ?*ServerActivity {
+            for (self.servers_activity.items) |*server_activity| {
+                const is_same_server = server_activity.address == activity.address and server_activity.port == activity.port;
+                if (is_same_server) {
+                    return server_activity;
+                }
+            }
+            return null;
+        }
+
+        /// Finds the least active server by timestamp and returns a pointer to it.
+        ///
+        /// Expects the servers_activity to be non empty.
+        pub fn find_least_active_server(self: *Self) *ServerActivity {
+            var least_active_server: *ServerActivity = &self.servers_activity.items[0];
+            for (self.servers_activity.items[1..]) |*server_activity| {
+                if (server_activity.timestamp_ns < least_active_server.timestamp_ns)
+                    least_active_server = server_activity;
+            }
+            return least_active_server;
+        }
     },
 
     pub fn id(self: *const Session) SessionId {
@@ -724,13 +1070,9 @@ const Session = union(enum(u1)) {
                 return connect_session.client_tcp_data_plane.session_id;
             },
             .udp_associate => |*udp_associate_session| {
-                assert(udp_associate_session.client_udp_data_plane.session_id == udp_associate_session.client_tcp_control_plane.session_id);
-                const session_id = udp_associate_session.client_udp_data_plane.session_id;
-                if (is_debug_mode) {
-                    for (udp_associate_session.udp_destinations.items) |*server_udp_data_plane|
-                        assert(server_udp_data_plane.session_id == session_id);
-                }
-                return session_id;
+                assert(udp_associate_session.servers_udp_data_plane.session_id == udp_associate_session.client_udp_data_plane.session_id);
+                assert(udp_associate_session.servers_udp_data_plane.session_id == udp_associate_session.client_tcp_control_plane.session_id);
+                return udp_associate_session.servers_udp_data_plane.session_id;
             },
         }
     }
@@ -741,16 +1083,18 @@ const Session = union(enum(u1)) {
                 const client_connection = &connect_session.client_tcp_data_plane;
                 const server_connection = &connect_session.server_tcp_data_plane;
                 assert(client_connection.socket != server_connection.socket);
+                assert(client_connection.socket > 2);
+                assert(server_connection.socket > 2);
                 assert(client_connection.session_id == server_connection.session_id);
 
                 assert(client_connection.kind == .client_tcp);
                 assert(server_connection.kind == .server_tcp);
 
-                assert(client_connection.negotiated_command != .none);
-                assert(server_connection.negotiated_command != .none);
+                // TODO: Try to get rid of these.
+                assert(client_connection.negotiated_command != .connect);
+                assert(server_connection.negotiated_command != .connect);
 
-                assert(
-                    client_connection.state == .command_negotiation or
+                assert(client_connection.state == .command_negotiation or
                     client_connection.state == .transferring or
                     client_connection.state == .terminated or
                     (client_connection.state == .terminating and client_connection.state.terminating == .transferring));
@@ -759,7 +1103,25 @@ const Session = union(enum(u1)) {
                     server_connection.state == .terminated or
                     (server_connection.state == .terminating and server_connection.state.terminating == .transferring));
             },
-            .udp_associate => unreachable, // TODO(UDP)
+            .udp_associate => |*udp_associate_session| {
+                const client_tcp_connection: *const Connection = &udp_associate_session.client_tcp_control_plane;
+                const client_udp_connection: *const UdpConnection = &udp_associate_session.client_udp_data_plane;
+                const servers_udp_connection: *const UdpConnection = &udp_associate_session.servers_udp_data_plane;
+
+                assert(client_tcp_connection.session_id == client_udp_connection.session_id);
+                assert(client_tcp_connection.session_id == servers_udp_connection.session_id);
+
+                assert(client_tcp_connection.socket > 2);
+                assert(client_udp_connection.socket > 2);
+                assert(servers_udp_connection.socket > 2);
+
+                assert(client_tcp_connection.socket != client_udp_connection.socket);
+                assert(client_tcp_connection.socket != servers_udp_connection.socket);
+                assert(client_udp_connection.socket != servers_udp_connection.socket);
+
+                assert(client_udp_connection.inflight_operations_ref_count <= client_udp_connection.inflight_operations.len);
+                assert(servers_udp_connection.inflight_operations_ref_count <= servers_udp_connection.inflight_operations.len);
+            },
         }
     }
 };
@@ -814,8 +1176,13 @@ const ProxyConfig = struct {
 
     defer_accept_timeout_sec: c_int = 10,
 
-    // TODO: add support for multiple addresses and custom ports.
-    ip_address: IP_Address,
+    /// TODO: add support for multiple addresses and custom ports.
+    /// TODO: Add flag to pick whether to bind to ipv4 or ipv6.
+    /// NOTE: We bind to an ipv4 address for listening to incoming client
+    /// connections, and we use both the same ipv4 address, and another
+    /// ipv6 address to communicate to servers.
+    ipv4_address: IO.net.Ip4Address,
+    ipv6_address: IO.net.Ip6Address,
 
     /// TODO: Deal with SSRF(https://en.wikipedia.org/wiki/Server-side_request_forgery).
     forbidden_dst_ports: []u16,
@@ -830,14 +1197,17 @@ const ProxyConfig = struct {
         listen_backlog: ?u32,
         defer_accept_timeout_sec: ?c_int,
 
-        ip_address: IP_Address,
+        ipv4_address: IO.net.Ip4Address,
+        ipv6_address: IO.net.Ip6Address,
+
         forbidden_dst_ports: []u16,
         forbidden_dst_ipv4_addresses: []u32,
         forbidden_dst_ipv6_addresses: []u128,
         forbidden_dst_domain_names: [][]const u8,
     }) !ProxyConfig {
         var proxy_config: ProxyConfig = .{
-            .ip_address = config.ip_address,
+            .ipv4_address = config.ipv4_address,
+            .ipv6_address = config.ipv6_address,
             .forbidden_dst_ports = config.forbidden_dst_ports,
             .forbidden_dst_ipv4_addresses = config.forbidden_dst_ipv4_addresses,
             .forbidden_dst_ipv6_addresses = config.forbidden_dst_ipv6_addresses,
@@ -875,8 +1245,10 @@ const Socks5Proxy = struct {
     time: utils.Time,
     stats: ProxyStats,
     config: ProxyConfig,
-    buffer_pool: BufferPool(constants.max_buffer_size),
-    udp_connection_pool: ChunkPool(Connection),
+    buffer_pool: BufferPool(constants.total_buffer_size),
+
+    servers_activity_pool: ChunkPool(ServerActivity),
+    inflight_operations_pool: ChunkPool(Operation),
 
     /// NOTE: This field is also used for closing connections when the proxy is at capacity.
     /// After receiving the close CQE, we reissue another accept SQE using this field.
@@ -886,6 +1258,9 @@ const Socks5Proxy = struct {
 
     proxy_termination_operation: Operation,
 
+    log_state_operation: Operation,
+
+    log_state_interval_sec: i64,
     /// Used for linking the client and server(s) and helps with clean up.
     session_id: SessionId,
 
@@ -918,6 +1293,9 @@ const Socks5Proxy = struct {
         // in negotiation phase and active sessions is less than `max_clients_count`.
         assert(proxy_config.max_clients_count > 0);
 
+        assert(proxy_config.max_udp_destinations > 0);
+        assert(proxy_config.max_udp_destinations % 2 == 0);
+
         var pending_clients: std.AutoHashMapUnmanaged(linux.fd_t, Connection) = .empty;
         try pending_clients.ensureTotalCapacity(allocator, proxy_config.max_clients_count);
         errdefer pending_clients.deinit(allocator);
@@ -927,11 +1305,11 @@ const Socks5Proxy = struct {
         errdefer active_sessions.deinit(allocator);
 
         const server_socket = try io_utils.setup_server_socket(
-            proxy_config.ip_address,
+            IP_Address{ .ip4 = proxy_config.ipv4_address },
             proxy_config.listen_backlog,
             proxy_config.defer_accept_timeout_sec,
         );
-        errdefer _ = linux.close(server_socket);
+        errdefer net.close_socket(server_socket);
         assert(server_socket > 2);
 
         const signalfd = try utils.setup_signalfd(&[_]linux.SIG{
@@ -939,15 +1317,30 @@ const Socks5Proxy = struct {
             linux.SIG.INT, // 2: graceful shutdown
             linux.SIG.TERM, // 15: graceful shutdown
         });
-        errdefer _ = linux.close(signalfd);
+        errdefer net.close_socket(signalfd);
         assert(signalfd > 2);
 
-        const buffers_count = utils.total_buffers_count(proxy_config.max_clients_count, proxy_config.max_udp_destinations);
-        var buffer_pool: BufferPool(constants.max_buffer_size) = try .init(allocator, buffers_count);
+        const buffers_count = utils.total_buffers_count(proxy_config.max_clients_count);
+        var buffer_pool: BufferPool(constants.total_buffer_size) = try .init(allocator, buffers_count);
         errdefer buffer_pool.deinit(allocator);
 
-        var udp_connection_pool: ChunkPool(Connection) = try .init(allocator, proxy_config.max_clients_count, proxy_config.max_udp_destinations);
-        errdefer udp_connection_pool.deinit(allocator);
+        const max_inflight_operations = utils.max_inflight_operations(proxy_config.max_clients_count, proxy_config.max_udp_destinations);
+        assert(max_inflight_operations % proxy_config.max_udp_destinations == 0);
+
+        // One chunk of length max_udp_destinations per udp connection.
+        const operation_chunks_count: u32 = max_inflight_operations / proxy_config.max_udp_destinations;
+        const operation_chunk_length: u8 = proxy_config.max_udp_destinations;
+
+        var inflight_operations_pool = try ChunkPool(Operation).init(allocator, operation_chunks_count, operation_chunk_length);
+        errdefer inflight_operations_pool.deinit(allocator);
+
+        // There are as many chunks as there are UDP sessions (or max_clients_count).
+        const activity_chunks_count: u32 = proxy_config.max_clients_count;
+        // Each chunk must hold as many as max_udp_destination addresses.
+        const activity_chunk_length: u8 = proxy_config.max_udp_destinations;
+
+        var servers_activity_pool = try ChunkPool(ServerActivity).init(allocator, activity_chunks_count, activity_chunk_length);
+        errdefer servers_activity_pool.deinit(allocator);
 
         const read_signalfd_operation = Operation{
             .read_signalfd = .{
@@ -955,6 +1348,11 @@ const Socks5Proxy = struct {
                 .siginfo = std.mem.zeroInit(linux.signalfd_siginfo, .{}),
             },
         };
+
+        // TODO: Pass this as argument to this function.
+        // NOTE: Only available for Debug mode.
+        const log_state_interval_sec: i64 = 5;
+        const log_state_operation = Operation{ .log_state = undefined };
 
         const proxy_termination_operation = Operation{ .nop = {} };
         const proxy = Socks5Proxy{
@@ -968,9 +1366,13 @@ const Socks5Proxy = struct {
 
             .session_id = 0,
             .buffer_pool = buffer_pool,
-            .udp_connection_pool = udp_connection_pool,
+            .servers_activity_pool = servers_activity_pool,
+            .inflight_operations_pool = inflight_operations_pool,
             .active_sessions = active_sessions,
             .pending_clients = pending_clients,
+
+            .log_state_interval_sec = log_state_interval_sec,
+            .log_state_operation = log_state_operation,
 
             .accept_operation = undefined,
             .read_signalfd_operation = read_signalfd_operation,
@@ -982,6 +1384,7 @@ const Socks5Proxy = struct {
     pub fn main_loop(self: *Socks5Proxy) !void {
         self.enqueue_read_signalfd();
         self.enqueue_accept_clients();
+        self.enqueue_log_proxy_state();
         _ = self.submit_all_no_wait() catch unreachable;
 
         std.log.info("proxy started: realtime={d}, monotonic_time={d}.", .{
@@ -1001,14 +1404,15 @@ const Socks5Proxy = struct {
                 _ = self.submit_all_no_wait() catch unreachable;
                 if (should_continue) continue;
             } else |err| {
-                std.log.err("encountered an error while handling cqes: {any}. exiting the proxy.", .{err});
+                switch (err) {
+                    else => std.log.err("handle_cqes failure reason: {any}. exiting the proxy.", .{err}),
+                    error.SignalInterrupt => continue,
+                }
             }
             // NOTE: A socks5 proxy has no insight into the bytes it transports (more or less).
             // Graceful termination is therefore impossible. Thus, we take the easy the path here,
             // simply canceling all requests, and exiting the app, the kernel will take care of the sockets tear down.
             // The requests cancelation may interrupt inflight sessions teardown. This is fine.
-            //
-            // TODO(IMPORTANT): Add a branch for error.CANCELED in every CQE handler.
             self.enqueue_cancel_all_requests();
             _ = self.submit_all_no_wait() catch unreachable;
             break;
@@ -1028,6 +1432,9 @@ const Socks5Proxy = struct {
                 .recv => self.handle_recv(completion),
                 .close => self.handle_close(completion),
                 .accept => self.handle_accept(completion),
+                .recvmsg => self.handle_recvmsg(completion),
+                .sendmsg => self.handle_sendmsg(completion),
+                .sendmsg_with_src => self.handle_sendmsg_with_src(completion),
                 .shutdown => self.handle_shutdown(completion),
                 .read_signalfd => {
                     if (self.handle_read_signalfd(completion)) {
@@ -1037,6 +1444,8 @@ const Socks5Proxy = struct {
                 },
                 .connect => self.handle_connect(completion),
                 .create_socket => self.handle_create_socket(completion),
+                .log_state => self.handle_log_state(completion),
+                .cancel_fd => self.handle_cancel_fd(completion),
                 .cancel_all_requests => unreachable,
                 else => unreachable,
             }
@@ -1049,8 +1458,9 @@ const Socks5Proxy = struct {
         assert(operation.* == .create_socket);
 
         const connection: *Connection = @alignCast(@fieldParentPtr("inflight_operation", operation));
-        assert(connection.negotiated_command == .connect or
-            connection.negotiated_command == .udp_associate);
+
+        // For UDP associate, we create the 2 sockets synchronously.
+        assert(connection.negotiated_command == .connect);
 
         const result: OsError!linux.fd_t = if (completion.res < 0)
             io_utils.io_uring_error(completion.res)
@@ -1062,47 +1472,76 @@ const Socks5Proxy = struct {
         const is_active_session = self.active_sessions.contains(connection.session_id);
         assert(is_active_session != is_pending_client);
 
-        if (result) |socket| {
-            assert(socket > 2);
-            defer assert(connection.state.command_negotiation == 0);
-            switch (connection.negotiated_command) {
-                .connect => {
-                    // Unlike the UDP_Associate, the CONNECT method requires a single create_socket + connect.
-                    // And this may only happen before session establishement (client still in pending).
-                    assert(is_pending_client);
-                    assert(connection.kind == .client_tcp);
-                    assert(connection.state == .command_negotiation);
-                    assert(connection.state.command_negotiation > 0);
+        if (result) |server_socket| {
+            assert(server_socket > 2);
 
-                    // NOTE: DNS resolution should've been performed by now.
-                    const command_request =
-                        parse_command_negotiation_request(connection.buffer_ptr[0..connection.state.command_negotiation]) catch unreachable;
+            // Unlike the UDP_Associate, the CONNECT method requires a single create_socket + connect.
+            // And this may only happen before session establishement (client still in pending).
+            assert(is_pending_client);
+            assert(connection.kind == .client_tcp);
+            assert(connection.state == .command_negotiation);
+            assert(connection.state.command_negotiation > 0);
 
-                    const connect_deadline_ns: u64 = connection.established_at_ns + (constants.max_connect_deadline_sec * std.time.ns_per_s);
-                    self.enqueue_connect(
-                        &connection.inflight_operation,
-                        socket,
-                        command_request.destination_address.posix_address,
-                        .{
-                            .ts = .{
-                                .sec = @intCast(connect_deadline_ns / std.time.ns_per_s),
-                                .nsec = @intCast(connect_deadline_ns % std.time.ns_per_s),
-                            },
-                            .flags = linux.IORING_TIMEOUT_ABS | linux.IORING_TIMEOUT_BOOTTIME,
-                        },
-                    );
-                    connection.state = .{ .command_negotiation = 0 };
+            const command_request =
+                parse_command_negotiation_request(connection.buffer_ptr[0..connection.state.command_negotiation]) catch unreachable;
+
+            // NOTE: DNS resolution should've been performed by now.
+            assert(command_request.destination_address != .domain_name);
+
+            // Before connecting to the server, we must make sure to bind the local
+            // address to a valid ipv4 / ipv6 rather than allow the kernel to pick one at random.
+            var bind_address: IP_Address = switch (command_request.ip_address_type()) {
+                .ipv4 => IP_Address{ .ip4 = self.config.ipv4_address },
+                .ipv6 => IP_Address{ .ip6 = self.config.ipv6_address },
+            };
+            bind_address.setPort(0);
+            net.bind_socket(server_socket, &bind_address) catch |err| {
+                switch (err) {
+                    error.BADF, error.LOOP, error.FAULT, error.INVAL, error.NOENT, error.NOTSOCK => unreachable,
+                    error.NAMETOOLONG, error.NOTDIR, error.ROFS, error.ISCONN, error.IO => unreachable,
+
+                    // This can either happen due to usage of a port <1024, or
+                    // when using domain sockets, we do neither of these.
+                    // TODO: See if it's possible for the kernel to pick an ephemeral
+                    // port <1024 and end up returning this error if it checks perms?
+                    error.ACCES => unreachable,
+
+                    error.NOMEM => std.log.debug("client(ip={d}, port={d}): bind_socket: failed due to low memory.", .{
+                        connection.remote_ip_address(), connection.port(),
+                    }),
+                    error.ADDRINUSE => std.log.debug("client(ip={d}, port={d}): bind_socket: address already in use.", .{
+                        connection.remote_ip_address(), connection.port(),
+                    }),
+                    error.ADDRNOTAVAIL => std.log.debug("client(ip={d}, port={d}): bind_socket: requested nonexistent interface or the address was not local.", .{
+                        connection.remote_ip_address(), connection.port(),
+                    }),
+                    else => std.log.warn("client(ip={d}, port={d}): bind_socket: unknown error {any}", .{
+                        connection.remote_ip_address(), connection.port(), err,
+                    }),
+                }
+                // NOTE: I should've never done it this way. I should've closed the server_socket
+                // asynchronously and then sent a reply to the client. Stupid hack.
+                self.enqueue_connection_reply_for_termination(connection, .socks_server_failure);
+                connection.socket = server_socket;
+                return;
+            };
+
+            const connect_deadline_ns: u64 = connection.established_at_ns + (constants.max_connect_deadline_sec * std.time.ns_per_s);
+            self.enqueue_connect(
+                &connection.inflight_operation,
+                server_socket,
+                command_request.destination_address.posix_address,
+                .{
+                    .ts = .{
+                        .sec = @intCast(connect_deadline_ns / std.time.ns_per_s),
+                        .nsec = @intCast(connect_deadline_ns % std.time.ns_per_s),
+                    },
+                    .flags = linux.IORING_TIMEOUT_ABS | linux.IORING_TIMEOUT_BOOTTIME,
                 },
-                // TODO(UDP)
-                .udp_associate => {
-                    // NOTE: For udp_associate we may need to enqueue many create_socket over the lifetime of the session.
-                    connection.state = .{ .command_negotiation = 0 };
-                },
-                else => unreachable,
-            }
+            );
+            connection.state = .{ .command_negotiation = 0 };
         } else |err| {
             switch (connection.negotiated_command) {
-                .none => unreachable,
                 .connect => {
                     assert(is_pending_client);
                     assert(connection.kind == .client_tcp);
@@ -1121,7 +1560,7 @@ const Socks5Proxy = struct {
                         },
                     }
                 },
-                .udp_associate => unreachable, // TODO(UDP)
+                .udp_associate => unreachable, // All udp sockets are created synchronously.
                 else => unreachable,
             }
         }
@@ -1204,8 +1643,7 @@ const Socks5Proxy = struct {
                     self.enqueue_shutdown(&connection.inflight_operation, connection.socket);
                 }
             },
-
-            .udp_associate => |*udp_associate_session| _ = &udp_associate_session, // TODO: finish
+            .udp_associate => unreachable, // Shutdown is never used for UDP.
         }
     }
 
@@ -1279,13 +1717,13 @@ const Socks5Proxy = struct {
                     connection.socket = server_socket;
                 },
 
-                // TODO: Should UDP connect ever fail ?
-                .udp_associate => unreachable, // TODO(UDP)
+                .udp_associate => unreachable, // There's a single connect in the UDP path and its synchronous.
                 else => unreachable,
             }
             return;
         }
 
+        assert(result == null);
         switch (connection.negotiated_command) {
             .connect => {
                 const server_socket = operation.connect.socket;
@@ -1334,7 +1772,7 @@ const Socks5Proxy = struct {
                     },
                 );
 
-                std.log.info("established_session(id={d}, client(ip={d}, port={d}), server(ip={d}, port={d})).", .{
+                std.log.info("established_connect_session(id={d}, client(ip={d}, port={d}), server(ip={d}, port={d})).", .{
                     server_connection.session_id,
                     client_connection.remote_ip_address(),
                     client_connection.port(),
@@ -1347,23 +1785,24 @@ const Socks5Proxy = struct {
                 session.assert_invariants();
                 assert(session.* == .connect);
 
-                switch (client_connection.negotiated_auth_method) {
-                    .none, .credentials => { // No wrapping required, just plain send.
-                        const send_flags = 0;
-                        const no_timeout = null; // TODO: Maybe timeout?
-                        self.enqueue_socket_send(
-                            &session.connect.client_tcp_data_plane.inflight_operation,
-                            session.connect.client_tcp_data_plane.socket,
-                            command_negotiation_success_reply_for_connect[0..],
-                            send_flags,
-                            no_timeout,
-                        );
-                    },
-                    else => unreachable, // We don't (and won't) support other auth methods.
+                // We don't (and won't) support other auth methods.
+                assert(client_connection.negotiated_auth_method == .none or client_connection.negotiated_auth_method == .credentials);
+                comptime {
+                    for (available_auth_methods) |auth_method|
+                        assert(auth_method == .none or auth_method == .credentials);
                 }
+
+                const send_flags = 0;
+                const no_timeout = null; // TODO: Maybe timeout?
+                self.enqueue_socket_send(
+                    &session.connect.client_tcp_data_plane.inflight_operation,
+                    session.connect.client_tcp_data_plane.socket,
+                    command_negotiation_success_reply_for_connect[0..],
+                    send_flags,
+                    no_timeout,
+                );
             },
-            // TODO(UDP): command_negotiation_success_reply_for_udp_associate must be copied into buffer_ptr since it's dynamic
-            .udp_associate => unreachable,
+            .udp_associate => unreachable, // There's a single connect in the UDP path and its synchronous.
             else => unreachable,
         }
     }
@@ -1403,6 +1842,7 @@ const Socks5Proxy = struct {
 
         const connection: *Connection = @alignCast(@fieldParentPtr("inflight_operation", operation));
         // It could be that this `connection`'s inflight_operation is used to close the opposing connection.
+        maybe(connection.socket != operation.close.fd);
         assert(connection.state == .terminated or
             connection.state == .terminating or
             (connection.state == .terminating_with_reply and connection.state.terminating_with_reply != .success));
@@ -1412,6 +1852,8 @@ const Socks5Proxy = struct {
 
         if (is_terminating_session) {
             const closed_fd = operation.close.fd;
+            assert(closed_fd > 2);
+
             const is_socket_owner = connection.socket == closed_fd;
 
             const session: *Session = self.active_sessions.getPtr(connection.session_id).?;
@@ -1465,29 +1907,45 @@ const Socks5Proxy = struct {
                 },
 
                 .udp_associate => |*udp_associate_session| {
-                    std.log.warn("handle_close: must be implemented for udp_associate.", .{});
-                    _ = &udp_associate_session;
-                }, // TODO: udp associate
+                    const client_udp_data_plane: *UdpConnection = &udp_associate_session.client_udp_data_plane;
+                    const servers_udp_data_plane: *UdpConnection = &udp_associate_session.servers_udp_data_plane;
+                    const client_tcp_control_plane: *Connection = &udp_associate_session.client_tcp_control_plane;
+
+                    assert(connection == client_tcp_control_plane);
+                    assert(client_udp_data_plane.kind == .terminating_client);
+                    assert(servers_udp_data_plane.kind == .terminating_servers);
+                    // The first ever close just ran. The next step is canceling the udp client's inflight_operations and then closing their sockets.
+                    if (is_socket_owner) {
+                        self.enqueue_cancel_fd(&connection.inflight_operation, client_udp_data_plane.socket, linux.IORING_ASYNC_CANCEL_ALL);
+                    } else {
+                        const is_first_udp_close = client_udp_data_plane.socket == closed_fd;
+                        if (is_first_udp_close) {
+                            self.enqueue_close(&connection.inflight_operation, servers_udp_data_plane.socket);
+                        } else {
+                            assert(servers_udp_data_plane.socket == closed_fd);
+                            self.stop_proxying(session);
+                        }
+                    }
+                },
             }
             return;
         }
 
         switch (connection.state) {
-            .auth_method_negotiation, .command_negotiation => {
-                if (connection.state == .command_negotiation)
-                    assert(connection.negotiated_auth_method != .none);
+            .auth_method_negotiation, .auth_sub_negotiation, .transferring, .terminated => unreachable,
 
-                // We could either be in the auth_method_negotiation still,
-                // or have yet to finish the command_negotiation for this field to have a different value.
-                maybe(connection.negotiated_command == .none);
-
-                assert(connection.socket == operation.close.fd);
-                // NOTE: We expect the close CQE to show up first before an accept returns the same fd as this Connection's.
-                assert(!self.active_sessions.contains(connection.session_id));
-
-                std.log.debug("client(ip={d}, port={d}, state={any}): removed from pending_clients.", .{ connection.remote_ip_address(), connection.port(), connection.state });
-                self.buffer_pool.put(connection.buffer_ptr);
-                assert(self.pending_clients.remove(connection.socket));
+            .command_negotiation => {
+                const is_server_socket_being_closed = connection.socket != operation.close.fd;
+                if (is_server_socket_being_closed) {
+                    self.enqueue_connection_reply_for_termination(connection, .socks_server_failure);
+                } else {
+                    assert(!self.active_sessions.contains(connection.session_id));
+                    std.log.debug("client(ip={d}, port={d}, state={any}): removed from pending_clients.", .{
+                        connection.remote_ip_address(), connection.port(), connection.state,
+                    });
+                    self.buffer_pool.put(connection.buffer_ptr);
+                    assert(self.pending_clients.remove(connection.socket));
+                }
             },
 
             .terminating_with_reply => |reply| {
@@ -1514,18 +1972,6 @@ const Socks5Proxy = struct {
                 std.log.debug("client(ip={d}, port={d}, state={any}): removed from pending_clients.", .{ connection.remote_ip_address(), connection.port(), connection.state });
                 self.buffer_pool.put(connection.buffer_ptr);
                 assert(self.pending_clients.remove(connection.socket));
-            },
-
-            // Both terminated and terminating.transferring are handled earlier.
-            .terminated => unreachable,
-
-            else => {
-                // TODO: handle remaining states: awaiting_udp_message
-                std.log.warn("client(ip={d}, port={d}, state={any}): no handler for close.", .{
-                    connection.remote_ip_address(),
-                    connection.port(),
-                    connection.state,
-                });
             },
         }
     }
@@ -1816,8 +2262,6 @@ const Socks5Proxy = struct {
         // to send data to either the client's own socket, or the server's socket.
         // We ensure that no misdirected send happens depending on this state.
         switch (connection.state) {
-            .awaiting_udp_message => unreachable, // TODO(UDP)
-
             // All sends before session establishement are directed towards the Connection's own socket.
             .auth_method_negotiation, .auth_sub_negotiation, .command_negotiation => assert(connection.socket == operation.send.socket),
 
@@ -1832,7 +2276,7 @@ const Socks5Proxy = struct {
 
                 // Catch all error which can be used before or after server_socket creation.
                 // Before in the case where socket creation fails.
-                // After in the case where socket creation succeeds but the connect(2) fails.
+                // After in the case where socket creation succeeds but the bind(2) / connect(2) fails.
                 .socks_server_failure => maybe(connection.socket == operation.send.socket),
             },
 
@@ -1856,7 +2300,7 @@ const Socks5Proxy = struct {
                             assert(connection == &connect_session.client_tcp_data_plane);
                             assert(connection.socket != operation.send.socket);
                         },
-                        .udp_associate => unreachable, // TODO(UDP)
+                        .udp_associate => unreachable, // No send ever occurs on the TCP socket in the UDP path.
                     }
                 },
                 .auth_method_negotiation, .auth_sub_negotiation, .command_negotiation => assert(connection.socket == operation.send.socket),
@@ -1865,16 +2309,12 @@ const Socks5Proxy = struct {
             .terminated, .transferring => {
                 const session: *Session = self.active_sessions.getPtr(connection.session_id).?;
 
-                // TODO(IMPORTANT): Revisit when implementing udp associate.
                 switch (session.*) {
                     .connect => |*connect_session| {
                         assert(connection == &connect_session.client_tcp_data_plane);
                         assert(connection.socket != operation.send.socket);
-                        
                     },
-                    .udp_associate => |*udp_associate_session| {
-                        _ = &udp_associate_session;
-                    },
+                    .udp_associate => unreachable, // No send ever occurs on the TCP socket in the UDP path.
                 }
             },
         }
@@ -1884,7 +2324,7 @@ const Socks5Proxy = struct {
 
         if (session_terminating_or_terminated) {
             const session: *Session = self.active_sessions.getPtr(connection.session_id).?;
-            assert(session.* == .connect); // TODO(IMPORTANT): Revisit when implementing udp associate.
+            assert(session.* == .connect);
             session.assert_invariants();
             assert(connection == &session.connect.client_tcp_data_plane);
 
@@ -1924,11 +2364,8 @@ const Socks5Proxy = struct {
             @intCast(completion.res);
 
         if (result) |bytes_sent| {
-            std.log.debug("client(ip={d}, port={d}, state={any}): sent bytes: {d}.", .{
-                connection.remote_ip_address(),
-                connection.port(),
-                connection.state,
-                bytes_sent,
+            std.log.debug("client(ip={d}, port={d}, state={any}): sent bytes: {any}", .{
+                connection.remote_ip_address(), connection.port(), connection.state, operation.send.buffer[0..bytes_sent],
             });
             // NOTE: Not entirely related to send(2), but the UDP payload can be 0 bytes in size.
             // However socks5 has a header per udp message which makes this case impossible when sending to the client.
@@ -1941,16 +2378,21 @@ const Socks5Proxy = struct {
                 // We can simply compare the `operation.send.buffer.len` with the `bytes_sent` to know if the send was short.
                 .command_negotiation => |bytes_so_far| {
                     assert(connection.negotiated_command != .none);
+
+                    // NOTE(IPV6): Once IPv6 is implemented on the client facing socket,
+                    // we can start sending these addresses in the reply.
                     const total_command_negotiation_bytes_sent: usize = bytes_sent + bytes_so_far;
-                    assert(total_command_negotiation_bytes_sent <= command_negotiation_success_ipv4_reply_message_size);
+                    assert(total_command_negotiation_bytes_sent <= command_negotiation_success_ipv6_reply_message_size);
                     assert(!self.pending_clients.contains(connection.socket));
-                    assert(self.active_sessions.contains(connection.session_id));
 
                     const sent_all_command_reply_bytes = bytes_sent == operation.send.buffer.len;
+                    if (sent_all_command_reply_bytes) {
+                        assert(total_command_negotiation_bytes_sent == command_negotiation_success_ipv4_reply_message_size or
+                            total_command_negotiation_bytes_sent == command_negotiation_success_ipv6_reply_message_size);
+                    }
                     defer {
                         if (sent_all_command_reply_bytes) {
                             assert(connection.state == .transferring);
-                            assert(total_command_negotiation_bytes_sent == command_negotiation_success_ipv4_reply_message_size);
                         } else {
                             assert(connection.state == .command_negotiation);
                             assert(connection.state.command_negotiation == total_command_negotiation_bytes_sent);
@@ -2104,7 +2546,7 @@ const Socks5Proxy = struct {
                     assert(operation.send.timeout == null);
 
                     const session: *Session = self.active_sessions.getPtr(connection.session_id).?;
-                    assert(session.* == .connect); // TODO(UDP)
+                    assert(session.* == .connect); // No send ever occurs on the TCP socket in the UDP path.
                     assert(operation.send.socket == session.connect.server_tcp_data_plane.socket);
 
                     const sent_all_bytes = operation.send.buffer.len == bytes_sent;
@@ -2185,7 +2627,7 @@ const Socks5Proxy = struct {
                         connection.remote_ip_address(),
                         connection.port(),
                     });
-                    maybe(connection.negotiated_command == .none); // TODO: verify other instances of this.
+                    // The only time we use a timeout for a send is when sending a reply, it's required by the RFC.
                     assert(connection.state == .terminating_with_reply);
 
                     const reply = connection.state.terminating_with_reply;
@@ -2196,11 +2638,13 @@ const Socks5Proxy = struct {
                     if (server_socket_was_created) {
                         const server_socket = connection.socket;
                         const client_socket = operation.send.socket;
+                        assert(connection.negotiated_command != .none);
                         assert(self.pending_clients.contains(client_socket));
                         assert(!self.pending_clients.contains(server_socket));
                         // Further restrict the possible replies after server_socket was created.
                         assert(reply != .command_not_supported and reply != .address_type_not_supported);
                     } else {
+                        maybe(connection.negotiated_command != .none);
                         assert(self.pending_clients.contains(connection.socket));
                         assert(reply == .socks_server_failure or // Could be encountered if the socket creation fails.
                             reply == .command_not_supported or reply == .address_type_not_supported);
@@ -2248,31 +2692,45 @@ const Socks5Proxy = struct {
                     defer assert(connection.state == .terminating or
                         (connection.state == .terminating_with_reply and connection.state.terminating_with_reply != .success));
                     if (self.active_sessions.getPtr(connection.session_id)) |session| {
-                        // NOTE(UDP): This path is unreachable as we don't send data to the tcp control socket after establishing the session.
                         // NOTE(BIND): Not going to be implemented.
-                        assert(session.* == .connect);
                         session.assert_invariants();
 
-                        assert(connection.state == .transferring);
-                        assert(connection.negotiated_command != .none);
-                        assert(!self.pending_clients.contains(connection.socket));
+                        switch (session.*) {
+                            .connect => |*connect_session| {
+                                assert(connection.state == .transferring);
+                                assert(connection.negotiated_command != .none);
+                                assert(!self.pending_clients.contains(connection.socket));
 
-                        session.connect.client_tcp_data_plane.state = .{ .terminating = .transferring };
-                        session.connect.server_tcp_data_plane.state = .{ .terminating = .transferring };
-                        self.enqueue_shutdown(
-                            &connection.inflight_operation,
-                            session.connect.server_tcp_data_plane.socket,
-                        );
+                                connect_session.client_tcp_data_plane.state = .{ .terminating = .transferring };
+                                connect_session.server_tcp_data_plane.state = .{ .terminating = .transferring };
+                                self.enqueue_shutdown(
+                                    &connection.inflight_operation,
+                                    connect_session.server_tcp_data_plane.socket,
+                                );
+                            },
+                            .udp_associate => |*udp_associate_session| {
+                                const client_udp_data_plane: *UdpConnection = &udp_associate_session.client_udp_data_plane;
+                                const servers_udp_data_plane: *UdpConnection = &udp_associate_session.servers_udp_data_plane;
+                                const client_tcp_control_plane: *Connection = &udp_associate_session.client_tcp_control_plane;
+
+                                assert(connection == client_tcp_control_plane);
+                                client_udp_data_plane.kind = .terminating_client;
+                                servers_udp_data_plane.kind = .terminating_servers;
+                                connection.state = .{ .terminating = .transferring };
+                                self.enqueue_close(&connection.inflight_operation, connection.socket);
+                            },
+                        }
                     } else {
                         assert(self.pending_clients.contains(connection.socket));
                         switch (connection.state) {
                             .auth_method_negotiation, .auth_sub_negotiation, .command_negotiation => {
-                                connection.state = .{ .terminating = switch (connection.state) {
+                                const phase: ConnectionPhase = switch (connection.state) {
                                     .auth_method_negotiation => .auth_method_negotiation,
                                     .auth_sub_negotiation => .auth_sub_negotiation,
                                     .command_negotiation => .command_negotiation,
                                     else => unreachable,
-                                } };
+                                };
+                                connection.state = .{ .terminating = phase };
                                 self.enqueue_connection_close(connection);
                             },
 
@@ -2289,8 +2747,6 @@ const Socks5Proxy = struct {
 
                             // These are post session establishement states. (Along with terminating.transferring).
                             .transferring, .terminated => unreachable,
-
-                            .awaiting_udp_message => unreachable, // TODO(UDP)
                         }
                     }
                 },
@@ -2317,6 +2773,390 @@ const Socks5Proxy = struct {
         }
     }
 
+    pub fn handle_sendmsg_with_src(self: *Socks5Proxy, completion: *const linux.io_uring_cqe) void {
+        const operation: *Operation = @ptrFromInt(completion.user_data);
+        assert(operation.* == .sendmsg_with_src);
+
+        // Client could send a 0 byte payload to the server.
+        maybe(operation.sendmsg_with_src.iovec.len == 0);
+        assert(operation.sendmsg_with_src.socket.* > 2);
+
+        const servers_udp_connection: *const UdpConnection = @alignCast(@fieldParentPtr("socket", operation.sendmsg_with_src.socket));
+        assert(servers_udp_connection.kind == .servers or servers_udp_connection.kind == .terminating_servers);
+
+        const session: *Session = self.active_sessions.getPtr(servers_udp_connection.session_id).?;
+        session.assert_invariants();
+
+        const udp_session = &session.udp_associate;
+        assert(!self.pending_clients.contains(udp_session.client_tcp_control_plane.socket));
+        assert(!self.pending_clients.contains(udp_session.client_udp_data_plane.socket));
+        assert(!self.pending_clients.contains(udp_session.servers_udp_data_plane.socket));
+
+        const client_udp_connection: *UdpConnection = &udp_session.client_udp_data_plane;
+        if (client_udp_connection.kind == .terminating_client) {
+            client_udp_connection.inflight_operations_ref_count -= 1;
+
+            const is_last_cqe = client_udp_connection.inflight_operations_ref_count == 0 and servers_udp_connection.inflight_operations_ref_count == 0 and
+                udp_session.client_tcp_control_plane.inflight_operation == .nop;
+
+            if (is_last_cqe) {
+                self.enqueue_close(&udp_session.client_tcp_control_plane.inflight_operation, udp_session.client_udp_data_plane.socket);
+            }
+            return;
+        }
+
+        const operation_index: usize = utils.get_slice_item_ptr_index(Operation, client_udp_connection.inflight_operations, operation);
+        const buffer_size: usize = constants.total_buffer_size / self.config.max_udp_destinations;
+        const result: OsError!usize = if (completion.res < 0) io_utils.io_uring_error(completion.res) else @intCast(completion.res);
+
+        if (result) |bytes_sent| {
+            // TODO(udp): Add metrics for udp session
+            std.log.debug("udp_connection(socket={d}, session_id={d}): send_with_source: sent bytes: {d}", .{
+                servers_udp_connection.socket, servers_udp_connection.session_id, bytes_sent,
+            });
+        } else |err| {
+            // TODO(udp): Add metrics for dropped messages for the udp session
+            // TODO: Check if there any other sendmsg errors that we can't recover from.
+            switch (err) {
+                error.OPNOTSUPP, error.BADF, error.NOTSOCK, error.FAULT, error.INVAL, error.INTR => unreachable,
+                error.NOTCONN, error.PIPE, error.ISCONN, error.CONNRESET, error.DESTADDRREQ, error.ALREADY => unreachable,
+
+                error.ACCES, error.MSGSIZE, error.AGAIN, error.NOBUFS, error.NOMEM => {
+                    std.log.warn("client_udp_connection(socket={d}, session_id={d}): sendmsg failure: {any}.", .{
+                        client_udp_connection.socket, client_udp_connection.session_id, err,
+                    });
+                },
+                else => std.log.err("client_udp_connection(socket={d}, session_id={d}): failed sendmsg with an unexpected error: {any}.", .{
+                    client_udp_connection.socket, client_udp_connection.session_id, err,
+                }),
+            }
+        }
+        const recvmsg_flags = 0;
+        const buffer_pos = operation_index * buffer_size;
+        self.enqueue_recvmsg(
+            &client_udp_connection.inflight_operations[operation_index],
+            &client_udp_connection.socket,
+            client_udp_connection.buffer_ptr[buffer_pos .. buffer_pos + buffer_size],
+            recvmsg_flags,
+        );
+    }
+
+    pub fn handle_sendmsg(self: *Socks5Proxy, completion: *const linux.io_uring_cqe) void {
+        const operation: *Operation = @ptrFromInt(completion.user_data);
+        assert(operation.* == .sendmsg);
+
+        assert(operation.sendmsg.socket.* > 2);
+
+        // NOTE: The `operation` belongs to the servers_connection but the socket pointer is for the client.
+        const client_udp_connection: *const UdpConnection = @alignCast(@fieldParentPtr("socket", operation.sendmsg.socket));
+        assert(client_udp_connection.kind == .client or client_udp_connection.kind == .terminating_client);
+
+        const session: *Session = self.active_sessions.getPtr(client_udp_connection.session_id).?;
+        session.assert_invariants();
+
+        var udp_session = &session.udp_associate;
+        assert(!self.pending_clients.contains(udp_session.client_tcp_control_plane.socket));
+        assert(!self.pending_clients.contains(udp_session.client_udp_data_plane.socket));
+        assert(!self.pending_clients.contains(udp_session.servers_udp_data_plane.socket));
+
+        assert(operation.sendmsg.iov[0].len == constants.minimum_udp_message_header_size or
+            operation.sendmsg.iov[0].len == constants.maximum_udp_message_header_size);
+
+        maybe(operation.sendmsg.iov[1].len > 0);
+        assert(operation.sendmsg.msghdr.iovlen == 2);
+
+        const servers_udp_connection: *UdpConnection = &udp_session.servers_udp_data_plane;
+        if (servers_udp_connection.kind == .terminating_servers) {
+            servers_udp_connection.inflight_operations_ref_count -= 1;
+
+            const is_last_cqe = servers_udp_connection.inflight_operations_ref_count == 0 and client_udp_connection.inflight_operations_ref_count == 0 and
+                udp_session.client_tcp_control_plane.inflight_operation == .nop;
+
+            if (is_last_cqe) {
+                self.enqueue_close(&udp_session.client_tcp_control_plane.inflight_operation, udp_session.client_udp_data_plane.socket);
+            }
+            return;
+        }
+
+        // Asserts that the operation is within bounds for the server_connection.
+        const operation_index: usize = utils.get_slice_item_ptr_index(Operation, servers_udp_connection.inflight_operations, operation);
+        const buffer_size: usize = constants.total_buffer_size / self.config.max_udp_destinations;
+
+        const result: OsError!usize = if (completion.res < 0) io_utils.io_uring_error(completion.res) else @intCast(completion.res);
+        if (result) |bytes_sent| {
+            // If the send was successful, then the total amount of bytes
+            // sent is going to be greater than zero (due to the header).
+            assert(bytes_sent > 0);
+        } else |err| {
+            // TODO(udp): Add metrics for dropped messages for the udp session
+            // TODO: Check if there any other sendmsg errors that we can't recover from.
+            switch (err) {
+                error.OPNOTSUPP, error.BADF, error.NOTSOCK, error.FAULT, error.INVAL, error.INTR => unreachable,
+                error.NOTCONN, error.PIPE, error.ISCONN, error.CONNRESET, error.DESTADDRREQ, error.ALREADY => unreachable,
+
+                error.ACCES, error.MSGSIZE, error.AGAIN, error.NOBUFS, error.NOMEM => std.log.warn("servers_udp_connection(socket={d}, session_id={d}): sendmsg failure: {any}.", .{
+                    servers_udp_connection.socket, servers_udp_connection.session_id, err,
+                }),
+                else => std.log.err("servers_udp_connection(socket={d}, session_id={d}): failed sendmsg with an unexpected error: {any}.", .{
+                    servers_udp_connection.socket, servers_udp_connection.session_id, err,
+                }),
+            }
+        }
+        const recvmsg_flags = 0;
+        const buffer_pos = operation_index * buffer_size;
+        self.enqueue_servers_recvmsg(
+            &servers_udp_connection.inflight_operations[operation_index],
+            &servers_udp_connection.socket,
+            servers_udp_connection.buffer_ptr[buffer_pos .. buffer_pos + buffer_size],
+            recvmsg_flags,
+        );
+    }
+
+    const ClientUdpMessageError = error{
+        ForbiddenTargetPort,
+        ForbiddenTargetAddress,
+    } || UdpMessageError;
+
+    pub fn parse_and_validate_udp_client_message(self: *Socks5Proxy, buffer: []const u8) ClientUdpMessageError!UdpMessage {
+        const client_udp_message = try UdpMessage.init(buffer);
+        maybe(client_udp_message.data.len == 0);
+
+        const is_forbidden_port = std.mem.findScalar(u16, self.config.forbidden_dst_ports, client_udp_message.port) != null;
+        if (is_forbidden_port) return error.ForbiddenTargetPort;
+
+        const is_forbidden_address = switch (client_udp_message.address) {
+            .ipv4 => |address| std.mem.findScalar(u32, self.config.forbidden_dst_ipv4_addresses, address) != null,
+            .ipv6 => |address| std.mem.findScalar(u128, self.config.forbidden_dst_ipv6_addresses, address) != null,
+        };
+        if (is_forbidden_address) return error.ForbiddenTargetAddress;
+        return client_udp_message;
+    }
+
+    pub fn handle_recvmsg(self: *Socks5Proxy, completion: *const linux.io_uring_cqe) void {
+        const operation: *Operation = @ptrFromInt(completion.user_data);
+        assert(operation.* == .recvmsg);
+
+        assert(operation.recvmsg.socket.* > 2);
+        assert(operation.recvmsg.buffer.len > 0);
+
+        assert(constants.total_buffer_size % self.config.max_udp_destinations == 0);
+        const buffer_size: usize = constants.total_buffer_size / self.config.max_udp_destinations;
+
+        const udp_connection: *UdpConnection = @alignCast(@fieldParentPtr("socket", operation.recvmsg.socket));
+        const operation_index: usize = utils.get_slice_item_ptr_index(Operation, udp_connection.inflight_operations, operation);
+        assert(!self.pending_clients.contains(udp_connection.socket));
+        assert(operation == &udp_connection.inflight_operations[operation_index]);
+
+        const session: *Session = self.active_sessions.getPtr(udp_connection.session_id).?;
+        session.assert_invariants();
+        assert(session.* == .udp_associate);
+
+        const udp_session = &session.udp_associate;
+        const is_client_connection = udp_connection.kind == .client or udp_connection.kind == .terminating_client;
+        if (is_client_connection) {
+            assert(operation.recvmsg.buffer.len == buffer_size);
+            assert(udp_connection == &udp_session.client_udp_data_plane);
+        } else {
+            assert(operation.recvmsg.buffer.len != buffer_size);
+            assert(udp_connection == &udp_session.servers_udp_data_plane);
+        }
+
+        if (udp_connection.kind == .terminating_servers or udp_connection.kind == .terminating_client) {
+            udp_connection.inflight_operations_ref_count -= 1;
+
+            const is_last_cqe =
+                udp_session.client_udp_data_plane.inflight_operations_ref_count == 0 and
+                udp_session.servers_udp_data_plane.inflight_operations_ref_count == 0 and
+                udp_session.client_tcp_control_plane.inflight_operation == .nop;
+
+            if (is_last_cqe) {
+                self.enqueue_close(&udp_session.client_tcp_control_plane.inflight_operation, udp_session.client_udp_data_plane.socket);
+            }
+            return;
+        }
+
+        const result: OsError!usize = if (completion.res < 0) io_utils.io_uring_error(completion.res) else @intCast(completion.res);
+        if (result) |bytes_received| {
+            std.log.debug("udp_connection(socket={d}, session_id={d}): recv bytes: {d}", .{ udp_connection.socket, udp_connection.session_id, bytes_received });
+            assert(bytes_received <= operation.recvmsg.buffer.len);
+            const buffer_pos = operation_index * buffer_size;
+            const operation_buffer = udp_connection.buffer_ptr[buffer_pos .. buffer_pos + buffer_size];
+            if (is_client_connection) {
+                // Checks for client address validity. Becomes unnecessary after connecting
+                // and having drained the socket buffers from all the pending messages.
+                const msg_source_address: PosixAddress = operation.recvmsg.remote_address;
+                if (udp_connection.remote_address) |client_remote_address| {
+                    const is_valid_source_address = net.equal_posix_addresses(
+                        &msg_source_address,
+                        &client_remote_address,
+                    );
+                    if (!is_valid_source_address) {
+                        std.log.debug("client_udp_connection(socket={d}, session_id={d}): packet from unknown client source: {any}", .{
+                            udp_connection.socket, udp_connection.session_id, msg_source_address,
+                        });
+                        const recvmsg_flags = 0;
+                        self.enqueue_recvmsg(
+                            &udp_connection.inflight_operations[operation_index],
+                            &udp_connection.socket,
+                            operation_buffer,
+                            recvmsg_flags,
+                        );
+                        return;
+                    } else {
+                        // Simply drop the packet if the source address is not valid.
+                    }
+                } else {
+                    // A valid client address here would be equal to the one used by
+                    // the client during session establishement.
+                    const expected_address: PosixAddress = udp_session.client_tcp_control_plane.remote_address;
+                    if (net.same_address(&msg_source_address, &expected_address)) {
+                        udp_connection.remote_address = msg_source_address;
+
+                        net.connect_socket(udp_connection.socket, udp_connection.remote_address.?) catch |err| {
+                            std.log.debug("client_udp_connection(socket={d}, session_id={d}): failed connecting to: {any}. reason: {any}", .{
+                                udp_connection.socket, udp_connection.session_id, msg_source_address, err,
+                            });
+                            const recvmsg_flags = 0;
+                            self.enqueue_recvmsg(
+                                &udp_connection.inflight_operations[operation_index],
+                                &udp_connection.socket,
+                                operation_buffer,
+                                recvmsg_flags,
+                            );
+                            return;
+                        };
+                    } else {
+                        std.log.debug("client_udp_connection(socket={d}, session_id={d}): packet from unknown client source: {any}", .{
+                            udp_connection.socket, udp_connection.session_id, msg_source_address,
+                        });
+                        const recvmsg_flags = 0;
+                        self.enqueue_recvmsg(
+                            &udp_connection.inflight_operations[operation_index],
+                            &udp_connection.socket,
+                            operation_buffer,
+                            recvmsg_flags,
+                        );
+                        return;
+                    }
+                }
+
+                const udp_message: []u8 = operation.recvmsg.buffer[0..bytes_received];
+                const client_udp_message = self.parse_and_validate_udp_client_message(udp_message) catch |err| {
+                    std.log.debug("client_udp_connection(socket={d}, session_id={d}): invalid client udp message: {any}", .{
+                        udp_connection.socket, udp_connection.session_id, err,
+                    });
+                    const recvmsg_flags = 0;
+                    self.enqueue_recvmsg(
+                        &udp_connection.inflight_operations[operation_index],
+                        &udp_connection.socket,
+                        operation_buffer,
+                        recvmsg_flags,
+                    );
+                    return;
+                };
+
+                const sendmsg_flags = 0;
+                // If the client is sending data to an IPv6, we must use an IPv6 address for the outgoing packet.
+                var source_address: PosixAddress = undefined;
+                _ = switch (client_udp_message.address) {
+                    .ipv4 => address_to_posix(&IP_Address{ .ip4 = self.config.ipv4_address }, &source_address),
+                    .ipv6 => address_to_posix(&IP_Address{ .ip6 = self.config.ipv6_address }, &source_address),
+                };
+                self.enqueue_sendmsg_with_src(
+                    &udp_connection.inflight_operations[operation_index],
+                    &udp_session.servers_udp_data_plane.socket,
+                    client_udp_message.data,
+                    sendmsg_flags,
+                    source_address,
+                    client_udp_message.destination_address(),
+                );
+                const server_address: u128 = switch (client_udp_message.address) {
+                    .ipv6 => |address| address,
+                    // NOTE: These are known as IPv4-compatible IPv6 addresses,
+                    // which are not to be confused with IPv4-mapped IPv6 addresses.
+                    //
+                    // They were deprecated by RFC 4291, we can safely use them
+                    // to store u32s as u128s without the need to map them.
+                    // Source: https://www.rfc-editor.org/info/rfc4291/#section-2.5.5
+                    .ipv4 => |address| @as(u128, address),
+                };
+                const server_activity = ServerActivity{ .address = server_address, .port = client_udp_message.port, .timestamp_ns = self.time.monotonic_clock() };
+                const server_was_updated = udp_session.update_or_add_server_activity(&server_activity);
+                _ = server_was_updated;
+            } else {
+                const remote_address: *const PosixAddress = &operation.recvmsg.remote_address;
+                // NOTE: The servers facing socket is dual-stack. On recvmsg the `remote_address`'s family
+                // will always be AF_INET6 since we indicate this when enqueuing the syscall using `namelen`
+                // and also the fact that ipv4 addresses are mapped to be ipv6.
+                assert(remote_address.any.family == linux.AF.INET6);
+                assert(operation.recvmsg.msghdr.namelen == @sizeOf(linux.sockaddr.in6));
+
+                const server_activity = ServerActivity{
+                    // NOTE: sockaddr.in6.addr is stored as big endian: https://man7.org/linux/man-pages/man3/sockaddr_in.3type.html
+                    .address = std.mem.readInt(u128, &remote_address.in6.addr, .big),
+                    .port = std.mem.bigToNative(u16, remote_address.in6.port),
+                    .timestamp_ns = self.time.monotonic_clock(),
+                };
+                const server_exists = udp_session.update_server_activity(&server_activity);
+                if (!server_exists) {
+                    // We can safely drop the packet here since it doesn't exist in the allowed
+                    // remotes or has has been flushed by newer entries added by the client.
+                    std.log.debug("servers_udp_connection(socket={d}, session_id={d}): dropping packet from unknown server: {any}", .{
+                        udp_connection.socket, udp_connection.session_id, server_activity,
+                    });
+                    const recvmsg_flags = 0;
+                    self.enqueue_servers_recvmsg(&udp_connection.inflight_operations[operation_index], &udp_connection.socket, operation_buffer, recvmsg_flags);
+                } else {
+                    // NOTE: If the server exists in the LRU cache, then the client
+                    // must have added it and thus its address must not be null.
+                    assert(udp_session.client_udp_data_plane.remote_address != null);
+
+                    const recv_buffer = operation.recvmsg.buffer;
+                    assert(&recv_buffer[0] == &operation_buffer[constants.maximum_udp_message_header_size..][0]);
+                    const header_size = serialize_udp_message_header(
+                        operation_buffer[0..constants.maximum_udp_message_header_size],
+                        server_activity.address,
+                        server_activity.port,
+                    );
+                    const header = operation_buffer[0..header_size];
+                    const sendmsg_flags = 0;
+                    self.enqueue_sendmsg_to_client(
+                        &udp_connection.inflight_operations[operation_index],
+                        &udp_session.client_udp_data_plane.socket,
+                        [2][]u8{ header, recv_buffer[0..bytes_received] },
+                        sendmsg_flags,
+                        udp_session.client_udp_data_plane.remote_address.?,
+                    );
+                }
+            }
+        } else |err| {
+            switch (err) {
+                error.MSGSIZE, error.IO, error.OPNOTSUPP, error.CONNRESET => unreachable,
+                error.NOTSOCK, error.NOTCONN, error.INVAL, error.INTR, error.FAULT, error.BADF, error.AGAIN => unreachable,
+
+                // log and retry.
+                error.CONNREFUSED, error.NETDOWN, error.NETUNREACH, error.HOSTUNREACH, error.NOBUFS, error.NOMEM => {
+                    std.log.warn("udp_connection(socket={d}, session_id={d}): recvmsg transient network/system error: {any}", .{
+                        udp_connection.socket, udp_connection.session_id, err,
+                    });
+                },
+                else => {
+                    std.log.err("udp_connection(socket={d}, session_id={d}): recmvsg unexpected error: {any}", .{
+                        udp_connection.socket, udp_connection.session_id, err,
+                    });
+                },
+            }
+            const recvmsg_flags = 0;
+            const buffer_pos = operation_index * buffer_size;
+            const operation_buffer = udp_connection.buffer_ptr[buffer_pos .. buffer_pos + buffer_size];
+            if (is_client_connection) {
+                self.enqueue_recvmsg(operation, operation.recvmsg.socket, operation_buffer, recvmsg_flags);
+            } else {
+                self.enqueue_servers_recvmsg(operation, operation.recvmsg.socket, operation_buffer, recvmsg_flags);
+            }
+        }
+    }
+
     pub fn handle_client_tcp_receive(self: *Socks5Proxy, connection: *Connection, completion: *const linux.io_uring_cqe) void {
         assert(connection.kind == .client_tcp);
         const operation: *Operation = @ptrFromInt(completion.user_data);
@@ -2327,8 +3167,6 @@ const Socks5Proxy = struct {
         // That is, when a Connection's inflight_operation generates a CQE, only that CQE's handler
         // is allowed to issue receives on that socket using that Connection's inflight_operation.
         switch (connection.state) {
-            .awaiting_udp_message => unreachable, // TODO(UDP)
-
             .auth_method_negotiation, .auth_sub_negotiation, .command_negotiation, .terminating_with_reply => assert(connection.socket == operation.recv.socket),
 
             .terminating => |phase| switch (phase) {
@@ -2354,7 +3192,8 @@ const Socks5Proxy = struct {
 
         if (session_terminating_or_terminated) {
             const session: *Session = self.active_sessions.getPtr(connection.session_id).?;
-            assert(session.* == .connect); // TODO(important): visit when implement udp associate.
+            // Only the current callback is allowed to set terminating for this *Connection so it can't execute twice and hit this path.
+            assert(session.* == .connect);
             assert(connection == &session.connect.client_tcp_data_plane);
 
             const server_connection: *Connection = &session.connect.server_tcp_data_plane;
@@ -2372,7 +3211,6 @@ const Socks5Proxy = struct {
                 maybe(self.pending_clients.contains(connection.socket));
             }
 
-            // TODO(IMPORTANT): ensure that the close(2) handler has a similar check
             const is_last_cqe = connection.state == .terminated;
             if (!is_last_cqe) {
                 @branchHint(.likely);
@@ -2389,12 +3227,7 @@ const Socks5Proxy = struct {
             @intCast(completion.res);
 
         if (result) |bytes_received| {
-            std.log.debug("client(ip={d}, port={d}, state={any}): recv bytes: {d}.", .{
-                connection.remote_ip_address(),
-                connection.port(),
-                connection.state,
-                bytes_received,
-            });
+            std.log.debug("client(ip={d}, port={d}, state={any}): recv bytes: {any}", .{ connection.remote_ip_address(), connection.port(), connection.state, operation.recv.buffer[0..bytes_received] });
 
             if (bytes_received > 0) {
                 switch (connection.state) {
@@ -2493,9 +3326,19 @@ const Socks5Proxy = struct {
                                     no_timeout,
                                 );
                             },
-                            // It is an error for the client control plane tcp socket to send us bytes.
+                            // NOTE: It is an error for the client control plane tcp socket to send us bytes.
                             // It should only call close(2) on its socket to signal EOF which gets handled in the (bytes_received == 0) branch.
-                            .udp_associate => unreachable, // TODO(UDP)
+                            .udp_associate => |*udp_associate_session| {
+                                const client_udp_data_plane: *UdpConnection = &udp_associate_session.client_udp_data_plane;
+                                const servers_udp_data_plane: *UdpConnection = &udp_associate_session.servers_udp_data_plane;
+                                const client_tcp_control_plane: *Connection = &udp_associate_session.client_tcp_control_plane;
+
+                                assert(connection == client_tcp_control_plane);
+                                client_udp_data_plane.kind = .terminating_client;
+                                servers_udp_data_plane.kind = .terminating_servers;
+                                connection.state = .{ .terminating = .transferring };
+                                self.enqueue_close(&connection.inflight_operation, connection.socket);
+                            },
                         }
                     },
 
@@ -2508,24 +3351,21 @@ const Socks5Proxy = struct {
 
                     // This state, along with terminating.transferring must've been handled earlier in the callback.
                     .terminated => unreachable,
-
-                    .awaiting_udp_message => unreachable, // TODO(UDP)
                 }
             } else {
                 switch (connection.state) {
                     .auth_method_negotiation, .auth_sub_negotiation, .command_negotiation => {
                         assert(self.pending_clients.contains(connection.socket));
                         assert(!self.active_sessions.contains(connection.session_id));
-                        connection.state = .{ .terminating = switch (connection.state) {
+                        const phase: ConnectionPhase = switch (connection.state) {
                             .auth_method_negotiation => .auth_method_negotiation,
                             .auth_sub_negotiation => .auth_sub_negotiation,
                             .command_negotiation => .command_negotiation,
                             else => unreachable,
-                        } };
+                        };
+                        connection.state = .{ .terminating = phase };
                         self.enqueue_connection_close(connection);
                     },
-
-                    .awaiting_udp_message => unreachable, // TODO(UDP)
 
                     .transferring => {
                         const session: *Session = self.active_sessions.getPtr(connection.session_id).?;
@@ -2547,9 +3387,20 @@ const Socks5Proxy = struct {
                                     server_connection.socket,
                                 );
                             },
+                            // This is the happy path for terminating the udp_associate_session.
                             .udp_associate => |*udp_associate_session| {
-                                // TODO: Implement udp. This is the happy path for closing the section.
-                                _ = udp_associate_session;
+                                const client_udp_data_plane: *UdpConnection = &udp_associate_session.client_udp_data_plane;
+                                const servers_udp_data_plane: *UdpConnection = &udp_associate_session.servers_udp_data_plane;
+                                const client_tcp_control_plane: *Connection = &udp_associate_session.client_tcp_control_plane;
+                                assert(connection == client_tcp_control_plane);
+
+                                client_udp_data_plane.kind = .terminating_client;
+                                servers_udp_data_plane.kind = .terminating_servers;
+                                connection.state = .{ .terminating = .transferring };
+                                self.enqueue_close(
+                                    &connection.inflight_operation,
+                                    connection.socket,
+                                );
                             },
                         }
                     },
@@ -2583,14 +3434,16 @@ const Socks5Proxy = struct {
                         } else null,
                     );
                 },
-
                 else => {
-                    std.log.warn("client(ip={d}, port={d}, state={any}): unexpected error when receiving data: {any}.", .{
-                        connection.remote_ip_address(),
-                        connection.port(),
-                        connection.state,
-                        err,
-                    });
+                    if (err == error.CONNRESET or err == error.CANCELED)
+                        std.log.debug("client(ip={d}, port={d}, state={any}): receive error: {any}.", .{
+                            connection.remote_ip_address(), connection.port(), connection.state, err,
+                        })
+                    else
+                        std.log.warn("client(ip={d}, port={d}, state={any}): unexpected error when receiving data: {any}.", .{
+                            connection.remote_ip_address(), connection.port(), connection.state, err,
+                        });
+
                     if (self.active_sessions.getPtr(connection.session_id)) |session| {
                         session.assert_invariants();
                         switch (session.*) {
@@ -2607,26 +3460,32 @@ const Socks5Proxy = struct {
 
                                 client_connection.state = .{ .terminating = .transferring };
                                 server_connection.state = .{ .terminating = .transferring };
-                                self.enqueue_shutdown(
-                                    &client_connection.inflight_operation,
-                                    server_connection.socket,
-                                );
+                                self.enqueue_shutdown(&client_connection.inflight_operation, server_connection.socket);
                             },
-                            .udp_associate => unreachable, // TODO(UDP)
+                            .udp_associate => |*udp_associate_session| {
+                                const client_udp_data_plane: *UdpConnection = &udp_associate_session.client_udp_data_plane;
+                                const servers_udp_data_plane: *UdpConnection = &udp_associate_session.servers_udp_data_plane;
+                                const client_tcp_control_plane: *Connection = &udp_associate_session.client_tcp_control_plane;
+                                assert(connection == client_tcp_control_plane);
+
+                                client_udp_data_plane.kind = .terminating_client;
+                                servers_udp_data_plane.kind = .terminating_servers;
+                                connection.state = .{ .terminating = .transferring };
+                                self.enqueue_close(&connection.inflight_operation, connection.socket);
+                            },
                         }
                     } else {
                         switch (connection.state) {
                             .auth_method_negotiation, .auth_sub_negotiation, .command_negotiation => {
-                                connection.state = .{ .terminating = switch (connection.state) {
+                                const phase: ConnectionPhase = switch (connection.state) {
                                     .auth_method_negotiation => .auth_method_negotiation,
                                     .auth_sub_negotiation => .auth_sub_negotiation,
                                     .command_negotiation => .command_negotiation,
                                     else => unreachable,
-                                } };
+                                };
+                                connection.state = .{ .terminating = phase };
                                 self.enqueue_connection_close(connection);
                             },
-
-                            .awaiting_udp_message => unreachable, // TODO(UDP)
 
                             .transferring => unreachable,
                             .terminating_with_reply => unreachable,
@@ -2644,8 +3503,9 @@ const Socks5Proxy = struct {
         assert(connection.state == .command_negotiation);
         assert(connection.state.command_negotiation > 0);
 
-        // TODO: decapsulate bytes first.
+        // NOTE: We don't implement auth methods which require encapsulation of the command negotiation bytes.
         const command_negotiation_bytes = connection.buffer_ptr[0..connection.state.command_negotiation];
+        std.log.debug("client(ip={d}, port={d}): command negotiation bytes: {any}", .{ connection.remote_ip_address(), connection.port(), command_negotiation_bytes });
         const command_request = parse_command_negotiation_request(command_negotiation_bytes) catch |err| {
             switch (err) {
                 error.NotEnoughBytes => {
@@ -2741,26 +3601,106 @@ const Socks5Proxy = struct {
         assert(connection.kind == .client_tcp);
         assert(connection.state == .command_negotiation);
 
-        if (command_request.destination_address == .domain_name) {
-            assert(command_request.command != .udp_associate);
-            // Check DNS cache. If TTL expired, or no entry, then send a DNS query.
-            return;
-        }
-
-        defer assert(connection.negotiated_command != .none);
+        // TODO: Implement DNS + check cache. If TTL expired, or no entry, then send a DNS query.
+        assert(command_request.destination_address != .domain_name);
+        // if (command_request.destination_address == .domain_name) {
+        //     assert(command_request.command != .udp_associate);
+        //     return;
+        // }
 
         switch (command_request.command) {
             .udp_associate => {
                 connection.negotiated_command = .udp_associate;
-                assert(command_request.destination_port() == 0 and command_request.destination_ip_address() == 0);
-                const domain = command_request.address_family();
-                const socket_type = linux.SOCK.DGRAM;
-                const protocol = linux.IPPROTO.UDP;
-                self.enqueue_create_socket(
-                    &connection.inflight_operation,
-                    domain,
-                    socket_type,
-                    protocol,
+                // NOTE: We simply ignore the dst.addr/dst.port provided by the client for udp_associate.
+                // assert(command_request.destination_port() == 0 and command_request.destination_ip_address() == 0);
+
+                // NOTE: We do socket creation synchronously since it's fast enough.
+                const udp_associate_sockets = create_sockets_for_udp_associate(&IP_Address{ .ip4 = self.config.ipv4_address }) catch |err| {
+                    std.log.debug("client(ip={d}, port={d}): failed creating sockets for udp_associate: {any}.", .{
+                        connection.remote_ip_address(), connection.port(), err,
+                    });
+                    // TODO: Reply should depend on err value.
+                    self.enqueue_connection_reply_for_termination(connection, .socks_server_failure);
+                    return;
+                };
+
+                // Copy the connection immediately, since it'll be overwritten
+                // once removed from the pending clients hashmap.
+                const client_tcp_connection = connection.*;
+                const client_udp_connection = UdpConnection{
+                    .kind = .{ .client = udp_associate_sockets.client_udp_socket_bind_port },
+                    .socket = udp_associate_sockets.client_udp_socket,
+                    .remote_address = null,
+
+                    .buffer_ptr = self.buffer_pool.get_array_ptr_assume_capacity(),
+                    .traffic_stats = .{},
+                    .session_id = client_tcp_connection.session_id,
+
+                    .inflight_operations_ref_count = 0,
+                    .inflight_operations = self.inflight_operations_pool.get_chunk(),
+                };
+                const servers_udp_connection = UdpConnection{
+                    .kind = .{ .servers = udp_associate_sockets.servers_udp_socket_bind_port },
+                    .socket = udp_associate_sockets.servers_udp_socket,
+                    .remote_address = null,
+
+                    .buffer_ptr = self.buffer_pool.get_array_ptr_assume_capacity(),
+                    .traffic_stats = .{},
+                    .session_id = client_tcp_connection.session_id,
+
+                    .inflight_operations_ref_count = 0,
+                    .inflight_operations = self.inflight_operations_pool.get_chunk(),
+                };
+                assert(!self.active_sessions.contains(connection.session_id));
+
+                // We copied this Connection up above, so it's safe to remove it here.
+                const was_removed_from_pending = self.pending_clients.remove(connection.socket);
+                assert(was_removed_from_pending);
+
+                const activity_buffer = self.servers_activity_pool.get_chunk();
+                assert(activity_buffer.len > 0);
+
+                const servers_activity: std.ArrayListUnmanaged(ServerActivity) = .initBuffer(activity_buffer);
+                self.active_sessions.putAssumeCapacity(
+                    client_tcp_connection.session_id,
+                    Session{
+                        .udp_associate = .{
+                            .servers_activity = servers_activity,
+                            .client_udp_data_plane = client_udp_connection,
+                            .servers_udp_data_plane = servers_udp_connection,
+                            .client_tcp_control_plane = client_tcp_connection,
+                        },
+                    },
+                );
+                const session: *Session = self.active_sessions.getPtr(client_tcp_connection.session_id).?;
+                session.assert_invariants();
+
+                std.log.debug("udp_associate(id={d}, client_udp(socket={d}, local_port={d}), servers_udp(socket={d}, local_port={d}))", .{
+                    session.id(),
+                    udp_associate_sockets.client_udp_socket,
+                    udp_associate_sockets.client_udp_socket_bind_port,
+
+                    udp_associate_sockets.servers_udp_socket,
+                    udp_associate_sockets.servers_udp_socket_bind_port,
+                });
+
+                const reply_size = serialize_udp_associate_success_reply(
+                    session.udp_associate.client_tcp_control_plane.buffer_ptr[0..],
+                    &IP_Address{ .ip4 = self.config.ipv4_address }, // TODO(IPv6): Once IPv6 is enabled on the client facing socket I need to refactor this.
+                    udp_associate_sockets.client_udp_socket_bind_port,
+                );
+                assert(reply_size == command_negotiation_success_ipv4_reply_message_size or
+                    reply_size == command_negotiation_success_ipv6_reply_message_size);
+
+                session.udp_associate.client_tcp_control_plane.state = .{ .command_negotiation = 0 };
+                const send_flags = 0;
+                const no_timeout = null;
+                self.enqueue_socket_send(
+                    &session.udp_associate.client_tcp_control_plane.inflight_operation,
+                    session.udp_associate.client_tcp_control_plane.socket,
+                    session.udp_associate.client_tcp_control_plane.buffer_ptr[0..reply_size],
+                    send_flags,
+                    no_timeout,
                 );
             },
             .connect => {
@@ -2776,8 +3716,7 @@ const Socks5Proxy = struct {
                     protocol,
                 );
             },
-            .bind => unreachable,
-            .none => unreachable,
+            else => unreachable,
         }
     }
 
@@ -2834,30 +3773,32 @@ const Socks5Proxy = struct {
                         return error.ForbiddenDomainName;
                 }
             },
-            .posix_address => |*posix_address| {
-                switch (posix_address.any.family) {
+            // NOTE: dst_addr here refers to the address that the client wants us to communicate with.
+            // We have to ignore it.
+            .posix_address => |*dst_addr| {
+                switch (dst_addr.any.family) {
                     linux.AF.INET => {
                         const is_forbidden_address =
-                            std.mem.findScalar(u32, self.config.forbidden_dst_ipv4_addresses, posix_address.in.addr) != null;
+                            std.mem.findScalar(u32, self.config.forbidden_dst_ipv4_addresses, dst_addr.in.addr) != null;
                         if (is_forbidden_address)
                             return error.Forbidden_IPV4_Address;
 
                         if (command_request.command == .udp_associate) {
-                            const is_valid_source_address = posix_address.in.addr == 0 and posix_address.in.port == 0;
-                            if (!is_valid_source_address)
-                                return error.Invalid_UDP_Source;
+                            // NOTE: Don't bother with this. Ignore it and only use the IP that the client
+                            // actually uses for the TCP connection to verify incoming UDP messages source against.
+                            const is_valid_source_address = dst_addr.in.addr == 0 and dst_addr.in.port == 0;
+                            if (!is_valid_source_address) {}
                         }
                     },
                     linux.AF.INET6 => {
-                        const address = std.mem.readInt(u128, &posix_address.in6.addr, .big);
+                        const address = std.mem.readInt(u128, &dst_addr.in6.addr, .big);
                         const is_forbidden_address = std.mem.findScalar(u128, self.config.forbidden_dst_ipv6_addresses, address) != null;
                         if (is_forbidden_address)
                             return error.Forbidden_IPV6_Address;
 
                         if (command_request.command == .udp_associate) {
-                            const is_valid_source_address = address == 0 and posix_address.in6.port == 0;
-                            if (!is_valid_source_address)
-                                return error.Invalid_UDP_Source;
+                            const is_valid_source_address = address == 0 and dst_addr.in6.port == 0;
+                            if (!is_valid_source_address) {}
                         }
                     },
                     else => unreachable,
@@ -2959,11 +3900,7 @@ const Socks5Proxy = struct {
             return;
         };
         assert(client_methods.len > 0);
-        std.log.debug("client(ip={d}, port={d}): sent methods: {any}.", .{
-            connection.remote_ip_address(),
-            connection.port(),
-            client_methods,
-        });
+        // std.log.debug("client(ip={d}, port={d}): sent methods: {any}.", .{ connection.remote_ip_address(), connection.port(), client_methods });
 
         const available_method: ?AuthMethod = auth_method: for (available_auth_methods) |auth_method| {
             const method_is_available =
@@ -3022,7 +3959,10 @@ const Socks5Proxy = struct {
         const operation: *Operation = @ptrFromInt(completion.user_data);
         assert(operation.* == .accept);
         assert(operation.accept.socket == self.server_socket);
-        assert(operation.accept.address_size == io_utils.get_address_length(&self.config.ip_address));
+
+        // We only accept on ipv4 addresses for now.
+        // Change this once we allow accepting ipv6 tcp connections.
+        assert(operation.accept.address_size == @sizeOf(linux.sockaddr.in));
 
         const result: OsError!linux.fd_t = if (completion.res < 0)
             io_utils.io_uring_error(completion.res)
@@ -3030,7 +3970,6 @@ const Socks5Proxy = struct {
             @intCast(completion.res);
 
         if (result) |client_socket| {
-            std.log.debug("new client socket: {d}", .{client_socket});
             const clients_count = self.active_sessions.count() + self.pending_clients.count();
             assert(clients_count <= self.config.max_clients_count);
 
@@ -3042,7 +3981,6 @@ const Socks5Proxy = struct {
                 self.enqueue_close(&self.accept_operation, client_socket);
             }
         } else |err| {
-            std.log.err("handle_accept: encountered an error while accepting clients: {any}.", .{ err });
             switch (err) {
                 error.CANCELED, error.PROTO => unreachable,
                 error.AGAIN, error.BADF => unreachable,
@@ -3050,17 +3988,17 @@ const Socks5Proxy = struct {
                 error.INTR, error.OPNOTSUPP => unreachable,
                 error.INVAL, error.PERM => unreachable,
 
-                error.MFILE, error.NFILE, error.NOBUFS, error.NOMEM, => {
+                error.MFILE, error.NFILE, error.NOBUFS, error.NOMEM => {
                     std.log.warn("accept: lack of system resources when accepting new clients: {any}.", .{err});
                     self.enqueue_accept_clients();
                 },
+                // TODO: See if defer_accept mitigates this.
                 error.CONNABORTED => {
                     std.log.debug("accept: client connection aborted before it finished the tcp handshake.", .{});
                     self.enqueue_accept_clients();
                 },
                 else => {
-                    std.log.err(
-                        "accept: unexpected error when accepting new clients: {any}. " ++
+                    std.log.err("accept: unexpected error when accepting new clients: {any}. " ++
                         "please handle it as new clients won't be accepted after this.", .{err});
                     // TODO: Restart the listener.
                     // The reason I don't retry the syscall here is that the error could truly be
@@ -3117,9 +4055,85 @@ const Socks5Proxy = struct {
         return false;
     }
 
+    pub fn handle_log_state(self: *Socks5Proxy, completion: *const linux.io_uring_cqe) void {
+        const operation: *Operation = @ptrFromInt(completion.user_data);
+        assert(operation.* == .log_state);
+
+        // Timer always fires.
+        assert(completion.res != 0);
+        const err: OsError = io_utils.io_uring_error(completion.res);
+
+        switch (err) {
+            error.FAULT, error.INVAL => unreachable,
+            error.CANCELED => unreachable, // We don't except to run this handler after canceling the timeout operation.
+
+            error.TIME => {
+                const clients_count = self.active_sessions.count() + self.pending_clients.count();
+                // TODO: Add more detailed logging.
+                std.log.warn("proxy_state={any}", .{ .{ .clients_count = clients_count } });
+            },
+            else => {
+                std.log.err("log_state: failure reason: {any}", .{err});
+                self.enqueue_log_proxy_state();
+            },
+        }
+    }
+
+    pub fn handle_cancel_fd(self: *Socks5Proxy, completion: *const linux.io_uring_cqe) void {
+        const operation: *Operation = @ptrFromInt(completion.user_data);
+        assert(operation.* == .cancel_fd);
+        assert(operation.cancel_fd.fd >= 0);
+
+        const connection: *Connection = @alignCast(@fieldParentPtr("inflight_operation", operation));
+        assert(connection.kind == .client_tcp);
+        maybe(self.pending_clients.contains(connection.socket));
+
+        var session: *Session = self.active_sessions.getPtr(connection.session_id).?;
+        assert(session.* == .udp_associate);
+        session.assert_invariants();
+
+        var udp_associate_session = &session.udp_associate;
+        const client_tcp_connection: *const Connection = &udp_associate_session.client_tcp_control_plane;
+        assert(connection == client_tcp_connection);
+
+        const client_udp_connection: *const UdpConnection = &udp_associate_session.client_udp_data_plane;
+        const servers_udp_connection: *const UdpConnection = &udp_associate_session.servers_udp_data_plane;
+        assert(client_udp_connection.kind == .terminating_client);
+        assert(servers_udp_connection.kind == .terminating_servers);
+
+        const is_first_cancel = client_udp_connection.socket == operation.cancel_fd.fd;
+        if (is_first_cancel) {
+            self.enqueue_cancel_fd(&connection.inflight_operation, servers_udp_connection.socket, linux.IORING_ASYNC_CANCEL_ALL);
+        } else {
+            assert(servers_udp_connection.socket == operation.cancel_fd.fd);
+
+            // NOTE: It's entirely possible that a sendmsg/recvmsg CQE is posted before its operation gets canceled.
+            // So we can't immediately submit close on the fd without first checking that all inflight sendmsg/recvmsg
+            // operating on the socket file descriptor are done with it using the reference count.
+            const is_last_cqe =
+                client_udp_connection.inflight_operations_ref_count == 0 and
+                servers_udp_connection.inflight_operations_ref_count == 0;
+
+            if (is_last_cqe) {
+                self.enqueue_close(&connection.inflight_operation, client_udp_connection.socket);
+            } else {
+                // This is supposed to signal to the sendmsg/recvmsg CQEs that the last cancel has ran, and so the
+                // last sendmsg/recvmsg callback has the responsibility of closing the sockets.
+                connection.inflight_operation = .{ .nop = {} };
+            }
+        }
+    }
+
     pub fn handle_new_client(self: *Socks5Proxy, client_socket: linux.fd_t, remote_address: PosixAddress) void {
         assert(client_socket > 2);
         const established_at_ns = self.time.monotonic_clock();
+
+        const enable_keep_alive: c_int = 1;
+        net.setsockopt(client_socket, linux.SOL.SOCKET, linux.SO.KEEPALIVE, &std.mem.toBytes(enable_keep_alive)) catch |err| {
+            std.log.debug("handle_new_client: failed setting keep_alive on socket {d} due to reason: {any}", .{ client_socket, err });
+            net.close_socket(client_socket);
+            return;
+        };
 
         const session_id: SessionId = self.next_session_id();
         assert(!self.pending_clients.contains(client_socket));
@@ -3142,11 +4156,8 @@ const Socks5Proxy = struct {
         };
         self.pending_clients.putAssumeCapacity(client_socket, client_connection);
 
-        std.log.debug("client(ip={d}, port={d}): session_id={d}, established_at={d}.", .{
-            client_connection.remote_ip_address(),
-            client_connection.port(),
-            session_id,
-            established_at_ns,
+        std.log.debug("client(ip={d}, port={d}, socket={d}, session_id={d}): was established_at: {d}", .{
+            client_connection.remote_ip_address(), client_connection.port(), client_connection.socket, session_id, established_at_ns,
         });
 
         if (is_debug_mode) {
@@ -3160,11 +4171,7 @@ const Socks5Proxy = struct {
                     err,
                 });
                 switch (err) {
-                    error.FAULT => unreachable,
-                    error.BADF => unreachable,
-                    error.INVAL => unreachable,
-                    error.NOPROTOOPT => unreachable,
-                    error.NOTSOCK => unreachable,
+                    error.FAULT, error.BADF, error.INVAL, error.NOPROTOOPT, error.NOTSOCK => unreachable,
                     else => {}, // NOTE: We don't exit here since this could be a benign error such as EACCES / ENOBUFS.
                 }
             }
@@ -3187,32 +4194,78 @@ const Socks5Proxy = struct {
     pub fn start_proxying(self: *Socks5Proxy, session: *Session) void {
         switch (session.*) {
             .udp_associate => |*udp_associate_session| {
-                const client_udp_connection: *Connection = &udp_associate_session.client_udp_data_plane;
-                const client_tcp_connection: *Connection = &udp_associate_session.client_tcp_control_plane;
+                assert(constants.total_buffer_size % self.config.max_udp_destinations == 0);
+                const buffer_size: usize = constants.total_buffer_size / self.config.max_udp_destinations;
 
-                assert(client_udp_connection.socket > 2);
-                assert(client_tcp_connection.socket > 2);
+                assert(constants.maximum_udp_message_header_size <= buffer_size);
+                assert(udp_associate_session.client_tcp_control_plane.state == .transferring);
 
-                assert(client_tcp_connection.socket != client_udp_connection.socket);
+                {
+                    const client_tcp_connection: *Connection = &udp_associate_session.client_tcp_control_plane;
+                    const recv_flags = 0;
+                    const no_timeout = null;
+                    self.enqueue_socket_recv(
+                        &client_tcp_connection.inflight_operation,
+                        client_tcp_connection.socket,
+                        client_tcp_connection.buffer_ptr[0..],
+                        recv_flags,
+                        no_timeout,
+                    );
+                }
 
-                assert(client_udp_connection.state == .transferring);
-                assert(client_tcp_connection.state == .transferring);
+                {
+                    const client_udp_connection: *UdpConnection = &udp_associate_session.client_udp_data_plane;
+                    assert(client_udp_connection.inflight_operations_ref_count == 0);
+                    assert(client_udp_connection.inflight_operations.len == self.config.max_udp_destinations);
+                    assert(client_udp_connection.kind == .client);
+                    assert(client_udp_connection.kind.client > 0);
 
-                assert(!self.pending_clients.contains(client_udp_connection.socket));
-                assert(!self.pending_clients.contains(client_tcp_connection.socket));
+                    client_udp_connection.inflight_operations_ref_count = self.config.max_udp_destinations;
+                    for (0..client_udp_connection.inflight_operations.len) |operation_index| {
+                        const buffer_pos = operation_index * buffer_size;
+                        const recvmsg_flags = 0;
+                        self.enqueue_recvmsg(
+                            &client_udp_connection.inflight_operations[operation_index],
+                            &client_udp_connection.socket,
+                            client_udp_connection.buffer_ptr[buffer_pos .. buffer_pos + buffer_size],
+                            recvmsg_flags,
+                        );
+                    }
+                    std.log.debug("client_udp_connection(socket={d}, session_id={d}, local_port={d}): submitted recvmsg.", .{
+                        client_udp_connection.socket, client_udp_connection.session_id, client_udp_connection.kind.client,
+                    });
+                }
 
-                assert(udp_associate_session.udp_destinations.items.len == 0);
+                // NOTE: If the client hasn't sent its first UDP packet, then there are no server messages
+                // which we would allow through since the activity lists would be empty. It might be tempting
+                // to avoid submitting these receives, but that is going to force me to do a check within
+                // every recvmsg handler to know if I should start the receives or not. I prefer to simply
+                // read and drop messages when they are not allowed to go through from the get go. This problem
+                // could've been avoided if I stored more information in the operation (like callbacks), which
+                // would've allowed me to execute specific callbacks depending on the current state instead
+                // of a single callback which matches on the state in a switch.
+                {
+                    const servers_udp_connection: *UdpConnection = &udp_associate_session.servers_udp_data_plane;
+                    assert(servers_udp_connection.inflight_operations_ref_count == 0);
+                    assert(servers_udp_connection.inflight_operations.len == self.config.max_udp_destinations);
+                    assert(servers_udp_connection.kind == .servers);
+                    assert(servers_udp_connection.kind.servers > 0);
 
-                const recv_flags = 0;
-                const no_timeout = null;
-                self.enqueue_socket_recv(
-                    &client_tcp_connection.inflight_operation,
-                    client_tcp_connection.socket,
-                    client_tcp_connection.buffer_ptr,
-                    recv_flags,
-                    no_timeout,
-                );
-                // TODO: handle udp receive here.
+                    servers_udp_connection.inflight_operations_ref_count = self.config.max_udp_destinations;
+                    for (0..servers_udp_connection.inflight_operations.len) |operation_index| {
+                        const buffer_pos: usize = operation_index * buffer_size;
+                        const recvmsg_flags = 0;
+                        self.enqueue_servers_recvmsg(
+                            &servers_udp_connection.inflight_operations[operation_index],
+                            &servers_udp_connection.socket,
+                            servers_udp_connection.buffer_ptr[buffer_pos .. buffer_pos + buffer_size],
+                            recvmsg_flags,
+                        );
+                    }
+                    std.log.debug("servers_udp_connection(socket={d}, session_id={d}, local_port={d}): submitted recvmsg.", .{
+                        servers_udp_connection.socket, servers_udp_connection.session_id, servers_udp_connection.kind.servers,
+                    });
+                }
             },
             .connect => |*connect_session| {
                 const server_connection: *Connection = &connect_session.server_tcp_data_plane;
@@ -3282,35 +4335,28 @@ const Socks5Proxy = struct {
             },
             // TODO: Review the udp associate session shutdown process.
             .udp_associate => |*udp_associate_session| {
-                const client_udp_connection: *Connection = &udp_associate_session.client_udp_data_plane;
-                const client_tcp_connection: *Connection = &udp_associate_session.client_tcp_control_plane;
+                const client_tcp_connection: *const Connection = &udp_associate_session.client_tcp_control_plane;
+                const client_udp_connection: *const UdpConnection = &udp_associate_session.client_udp_data_plane;
+                const servers_udp_connection: *const UdpConnection = &udp_associate_session.servers_udp_data_plane;
 
-                // Already checked in the session.id() up above.
-                // assert(client_udp_connection.session_id == client_tcp_connection.session_id);
+                assert(client_tcp_connection.state == .terminating);
+                assert(client_udp_connection.kind == .terminating_client);
+                assert(servers_udp_connection.kind == .terminating_servers);
 
-                assert(client_udp_connection.state == .terminated);
-                assert(client_tcp_connection.state == .terminated);
-
-                assert(client_udp_connection.socket != client_tcp_connection.socket);
-
-                self.buffer_pool.put(client_udp_connection.buffer_ptr);
+                assert(client_tcp_connection.inflight_operation == .close);
+                assert(client_udp_connection.inflight_operations_ref_count == 0);
+                assert(servers_udp_connection.inflight_operations_ref_count == 0);
                 self.buffer_pool.put(client_tcp_connection.buffer_ptr);
+                self.buffer_pool.put(client_udp_connection.buffer_ptr);
+                self.buffer_pool.put(servers_udp_connection.buffer_ptr);
+                self.inflight_operations_pool.put_chunk(client_udp_connection.inflight_operations);
+                self.inflight_operations_pool.put_chunk(servers_udp_connection.inflight_operations);
+                self.servers_activity_pool.put_chunk(udp_associate_session.servers_activity.allocatedSlice());
 
-                const server_connections_chunk = udp_associate_session.udp_destinations.allocatedSlice();
-                for (server_connections_chunk) |*server_udp_data_plane| {
-                    self.buffer_pool.put(server_udp_data_plane.buffer_ptr);
-                }
-                self.udp_connection_pool.put_chunk(server_connections_chunk);
-
+                // TODO: log stats after implementing them.
+                std.log.info("terminated: udp_associate_session(id={d}).", .{session.id()});
                 const session_was_removed = self.active_sessions.remove(client_tcp_connection.session_id);
                 assert(session_was_removed);
-                std.log.info("terminated: udp_associate_session(id={d}, client_udp(ip={d}, port={d}), client_tcp(ip={d}, port={d})).", .{
-                    session.id(),
-                    client_udp_connection.remote_ip_address(),
-                    client_udp_connection.port(),
-                    client_tcp_connection.remote_ip_address(),
-                    client_tcp_connection.port(),
-                });
             },
         }
     }
@@ -3367,28 +4413,186 @@ const Socks5Proxy = struct {
         link_timeout_sqe.flags |= linux.IOSQE_CQE_SKIP_SUCCESS;
     }
 
-    pub fn enqueue_sendmsg(self: *Socks5Proxy, operation: *Operation, socket: linux.fd_t) void {
-        _ = &self;
-        _ = &operation;
-        _ = &socket;
+    pub fn enqueue_sendmsg_to_client(
+        self: *Socks5Proxy, operation: *Operation, socket: *linux.fd_t, buffers: [2][]u8, flags: u32, destination_address: PosixAddress,
+    ) void {
+        assert(
+            buffers[0].len == constants.maximum_udp_message_header_size or
+                buffers[0].len == constants.minimum_udp_message_header_size,
+        );
+        maybe(buffers[1].len == 0);
+        self.enqueue_sendmsg(operation, socket, buffers, flags, destination_address);
     }
 
-    pub fn enqueue_recvmsg(self: *Socks5Proxy, operation: *Operation, socket: linux.fd_t) void {
-        _ = &self;
-        _ = &operation;
-        _ = &socket;
+    pub fn enqueue_sendmsg(
+        self: *Socks5Proxy, operation: *Operation, socket: *linux.fd_t, buffers: [2][]u8, flags: u32, destination_address: PosixAddress,
+    ) void {
+        assert(socket.* > 2);
+        operation.* = .{
+            .sendmsg = .{
+                .socket = socket,
+                .flags = flags | linux.MSG.NOSIGNAL,
+                .iov = [2]posix.iovec{
+                    .{ .base = buffers[0].ptr, .len = buffers[0].len },
+                    .{ .base = buffers[1].ptr, .len = buffers[1].len },
+                },
+                .msghdr = undefined,
+                .destination_address = destination_address,
+            },
+        };
+        operation.sendmsg.msghdr = .{
+            .name = &operation.sendmsg.destination_address.any,
+            .namelen = net.posix_address_size(&destination_address),
+
+            .iov = @ptrCast(&operation.sendmsg.iov),
+            .iovlen = 2,
+
+            .control = null,
+            .controllen = 0,
+
+            .flags = 0,
+        };
+
+        const user_data: u64 = @intFromPtr(operation);
+        _ = self.io_ring.sendmsg(user_data, socket.*, &operation.sendmsg.msghdr, operation.sendmsg.flags) catch {
+            warn_submission_queue_full(.sendmsg);
+            _ = self.submit_all_no_wait() catch unreachable;
+            _ = self.io_ring.sendmsg(user_data, socket.*, &operation.sendmsg.msghdr, operation.sendmsg.flags) catch unreachable;
+        };
     }
 
-    pub fn enqueue_sendmsg_gso(self: *Socks5Proxy, operation: *Operation, socket: linux.fd_t) void {
-        _ = &self;
-        _ = &operation;
-        _ = &socket;
+    pub fn enqueue_sendmsg_with_src(
+        self: *Socks5Proxy,
+        operation: *Operation,
+        socket: *linux.fd_t,
+        buffer: []const u8,
+        flags: u32,
+        source_address: PosixAddress,
+        destination_address: PosixAddress,
+    ) void {
+        assert(socket.* > 2);
+        maybe(buffer.len == 0); // Totally legit for UDP.
+        operation.* = .{
+            .sendmsg_with_src = .{
+                .socket = socket,
+                .flags = flags | linux.MSG.NOSIGNAL,
+                .iovec = .{ .base = buffer.ptr, .len = buffer.len },
+                .msghdr = undefined,
+                .cmsg_buffer = @splat(0),
+                .source_address = source_address,
+                .destination_address = destination_address,
+            },
+        };
+        const cmsg_buffer = &operation.sendmsg_with_src.cmsg_buffer;
+        const cmsg_header: *linux.cmsghdr = @ptrCast(cmsg_buffer);
+        cmsg_header.* = switch (source_address.any.family) {
+            linux.AF.INET => .{
+                .len = net.cmsg.len(@sizeOf(linux.in_pktinfo)),
+                .level = linux.SOL.IP,
+                .type = linux.IP.PKTINFO,
+            },
+            linux.AF.INET6 => .{
+                .len = net.cmsg.len(@sizeOf(linux.in6_pktinfo)),
+                .level = linux.SOL.IPV6,
+                .type = linux.IPV6.PKTINFO,
+            },
+            else => unreachable,
+        };
+
+        // NOTE: Header should have a valid value before calling cmsg.data on the cmsg_header.
+        const cmsg_data_section: []u8 align(net.cmsg_align) = net.cmsg.data(cmsg_header);
+        assert(@sizeOf(linux.in6_pktinfo) <= cmsg_data_section.len);
+
+        switch (source_address.any.family) {
+            linux.AF.INET => {
+                const pktinfo_bytes = std.mem.toBytes(linux.in_pktinfo{
+                    .ifindex = 0,
+                    .addr = undefined,
+                    .spec_dst = source_address.in.addr,
+                });
+                @memcpy(cmsg_data_section[0..@sizeOf(linux.in_pktinfo)], &pktinfo_bytes);
+            },
+            linux.AF.INET6 => {
+                const pktinfo_bytes = std.mem.toBytes(linux.in6_pktinfo{ .ifindex = 0, .addr = source_address.in6.addr });
+                @memcpy(cmsg_data_section[0..@sizeOf(linux.in6_pktinfo)], &pktinfo_bytes);
+            },
+            else => unreachable,
+        }
+
+        const controllen = switch (source_address.any.family) {
+            linux.AF.INET => net.cmsg.len(@sizeOf(linux.in_pktinfo)),
+            linux.AF.INET6 => net.cmsg.len(@sizeOf(linux.in6_pktinfo)),
+            else => unreachable,
+        };
+
+        const msghdr = &operation.sendmsg_with_src.msghdr;
+        msghdr.* = linux.msghdr_const{
+            .name = &operation.sendmsg_with_src.destination_address.any,
+            .namelen = net.posix_address_size(&operation.sendmsg_with_src.destination_address),
+
+            .iov = @ptrCast(&operation.sendmsg_with_src.iovec),
+            .iovlen = 1,
+
+            .control = @as(*anyopaque, cmsg_buffer),
+            .controllen = controllen,
+
+            .flags = 0, // Unused for sendmsg.
+        };
+
+        const user_data: u64 = @intFromPtr(operation);
+        _ = self.io_ring.sendmsg(user_data, socket.*, msghdr, operation.sendmsg_with_src.flags) catch {
+            warn_submission_queue_full(.sendmsg_with_src);
+            _ = self.submit_all_no_wait() catch unreachable;
+            _ = self.io_ring.sendmsg(user_data, socket.*, msghdr, operation.sendmsg_with_src.flags) catch unreachable;
+        };
     }
 
-    pub fn enqueue_recvmsg_gro(self: *Socks5Proxy, operation: *Operation, socket: linux.fd_t) void {
-        _ = &self;
-        _ = &operation;
-        _ = &socket;
+    pub fn enqueue_servers_recvmsg(self: *Socks5Proxy, operation: *Operation, socket: *linux.fd_t, buffer: []u8, flags: u32) void {
+        // TODO: Validate in ProxyConfig.
+        assert(constants.total_buffer_size % self.config.max_udp_destinations == 0);
+
+        const buffer_size: usize = constants.total_buffer_size / self.config.max_udp_destinations;
+        assert(buffer.len == buffer_size);
+        assert(buffer.len >= constants.maximum_udp_message_header_size);
+
+        // NOTE: We reserve the first `maximum_udp_message_header_size` bytes to allow us to write
+        // the header into once we receive a message from a server. I use the maximum possible header
+        // size to allow for both ipv4 and ipv6 traffic (using the IPV6_ONLY socket option).
+        const buffer_no_header: []u8 = buffer[constants.maximum_udp_message_header_size..];
+        self.enqueue_recvmsg(operation, socket, buffer_no_header, flags);
+    }
+
+    pub fn enqueue_recvmsg(self: *Socks5Proxy, operation: *Operation, socket: *linux.fd_t, buffer: []u8, flags: u32) void {
+        assert(socket.* > 2);
+        assert(buffer.len > 0);
+        operation.* = .{ .recvmsg = .{
+            .socket = socket,
+            .buffer = buffer,
+            .flags = flags,
+            .remote_address = undefined,
+            .iovec = .{ .base = buffer.ptr, .len = buffer.len },
+            .msghdr = undefined,
+        } };
+
+        const msghdr: *linux.msghdr = &operation.recvmsg.msghdr;
+        msghdr.* = .{
+            .name = &operation.recvmsg.remote_address.any,
+            .namelen = @sizeOf(linux.sockaddr.in6),
+
+            .iov = @ptrCast(&operation.recvmsg.iovec),
+            .iovlen = 1,
+
+            .control = null,
+            .controllen = 0,
+
+            .flags = 0,
+        };
+        const user_data: u64 = @intFromPtr(operation);
+        _ = self.io_ring.recvmsg(user_data, socket.*, msghdr, flags) catch {
+            warn_submission_queue_full(.recvmsg);
+            _ = self.submit_all_no_wait() catch unreachable;
+            _ = self.io_ring.recvmsg(user_data, socket.*, msghdr, flags) catch unreachable;
+        };
     }
 
     pub fn enqueue_shutdown(self: *Socks5Proxy, operation: *Operation, socket: linux.fd_t) void {
@@ -3405,6 +4609,23 @@ const Socks5Proxy = struct {
             _ = self.submit_all_no_wait() catch unreachable;
             _ = self.io_ring.shutdown(user_data, socket, how) catch unreachable;
         };
+    }
+
+    pub fn enqueue_cancel_fd(self: *Socks5Proxy, operation: *Operation, fd: linux.fd_t, flags: u32) void {
+        assert(fd >= 0);
+        operation.* = .{ .cancel_fd = .{ .fd = fd, .flags = flags } };
+
+        const user_data: u64 = @intFromPtr(operation);
+        var cancel_sqe = self.io_ring.get_sqe() catch |err| switch (err) {
+            error.SubmissionQueueFull => sqe: {
+                warn_submission_queue_full(.cancel_fd);
+                _ = self.submit_all_no_wait() catch unreachable;
+                break :sqe self.io_ring.get_sqe() catch unreachable;
+            },
+            else => unreachable,
+        };
+        cancel_sqe.prep_cancel_fd(fd, flags);
+        cancel_sqe.user_data = user_data;
     }
 
     /// Difficult to do this properly, there's many issues with this and things to figure out:
@@ -3450,6 +4671,7 @@ const Socks5Proxy = struct {
 
     /// Used for replying during the command negotiation phase.
     pub fn enqueue_connection_reply_for_termination(self: *Socks5Proxy, connection: *Connection, reply: Reply) void {
+        std.log.debug("connection(socket={d}, session_id={d}): terminating due to: {any}", .{ connection.socket, connection.session_id, reply });
         assert(reply != .success);
         assert(connection.kind == .client_tcp);
         assert(connection.state == .command_negotiation);
@@ -3651,6 +4873,28 @@ const Socks5Proxy = struct {
         };
     }
 
+    pub fn enqueue_log_proxy_state(self: *Socks5Proxy) void {
+        if (builtin.mode != .Debug) return;
+
+        var operation: *Operation = &self.log_state_operation;
+        assert(operation.* == .log_state);
+        assert(self.log_state_interval_sec > 0);
+
+        operation.log_state.ts = .{ .nsec = 0, .sec = self.log_state_interval_sec };
+        const user_data: u64 = @intFromPtr(operation);
+        const timeout_count = 0; // Makes ring post CQE only when the timeout fires.
+
+        // This will hopefully be enabled before the next merge window.
+        const IORING_TIMEOUT_MULTISHOT = 1 << 6;
+        const timeout_flags: u32 = IORING_TIMEOUT_MULTISHOT | linux.IORING_TIMEOUT_REALTIME;
+
+        _ = self.io_ring.timeout(user_data, &operation.log_state.ts, timeout_count, timeout_flags) catch {
+            warn_submission_queue_full(.timeout);
+            _ = self.submit_all_no_wait() catch unreachable;
+            _ = self.io_ring.timeout(user_data, &operation.log_state.ts, timeout_count, timeout_flags) catch unreachable;
+        };
+    }
+
     pub fn enqueue_read_signalfd(self: *Socks5Proxy) void {
         var operation: *Operation = &self.read_signalfd_operation;
         assert(operation.read_signalfd.fd > 2);
@@ -3682,11 +4926,10 @@ const Socks5Proxy = struct {
         self.accept_operation = .{
             .accept = .{
                 .socket = self.server_socket,
-                .address = undefined, // This will contain the address of the client on successfull accept(2).
-                .address_size = switch (self.config.ip_address) {
-                    .ip4 => @sizeOf(linux.sockaddr.in),
-                    .ip6 => @sizeOf(linux.sockaddr.in6),
-                },
+                .address = undefined, // This will contain the address of the client on successfull accept(2). Which will be an ipv4 address.
+                // NOTE(IPv6): We don't use a dual-stack socket on the client facing side.
+                // We do however when it comes to servers. Should be changed once IPv6 is fully implemented.
+                .address_size = @sizeOf(linux.sockaddr.in),
             },
         };
         const user_data: u64 = @intFromPtr(&self.accept_operation);
@@ -3814,7 +5057,7 @@ const Socks5Proxy = struct {
 
     // TODO: Maybe track how many of these were generated ?
     pub fn warn_submission_queue_full(operation_name: @EnumLiteral()) void {
-        std.log.warn("{any}: submission queue is full. consider readjusting the ring size.", .{operation_name});
+        std.log.debug("{any}: submission queue is full. consider readjusting the ring size.", .{operation_name});
     }
 
     pub fn shutdown_deinit(self: *Socks5Proxy) void {
@@ -3823,7 +5066,7 @@ const Socks5Proxy = struct {
 
     pub fn deinit(self: *Socks5Proxy, allocator: Allocator) void {
         _ = linux.close(self.read_signalfd_operation.read_signalfd.fd);
-        _ = linux.close(self.server_socket);
+        net.close_socket(self.server_socket);
         self.io_ring.deinit();
         self.buffer_pool.deinit(allocator);
         self.pending_clients.deinit(allocator);
@@ -3835,16 +5078,20 @@ const Socks5Proxy = struct {
 pub fn main(init: std.process.Init) !void {
     _ = &init.io;
     const allocator = std.heap.page_allocator;
-    const address = "127.0.0.1";
-    const bind_ip = try IP_Address.parse(address, constants.socks_port);
+    const address_v4 = "127.0.0.1";
+    const address_v6 = "::1";
+
+    const ipv4_address = try IP_Address.parse(address_v4, constants.socks_port);
+    const ipv6_address = try IP_Address.parse(address_v6, 0);
+
     const proxy_config = ProxyConfig{
         .io_ring_size = 256,
         .max_clients_count = 8,
         .max_udp_destinations = 32,
         .listen_backlog = 64,
         .defer_accept_timeout_sec = 10,
-        .ip_address = bind_ip,
-
+        .ipv4_address = ipv4_address.ip4,
+        .ipv6_address = ipv6_address.ip6,
         .forbidden_dst_ports = &.{},
         .forbidden_dst_ipv4_addresses = &.{},
         .forbidden_dst_ipv6_addresses = &.{},
@@ -3853,6 +5100,14 @@ pub fn main(init: std.process.Init) !void {
     var socks_proxy = try Socks5Proxy.init(proxy_config, allocator);
     defer socks_proxy.deinit(allocator);
 
-    std.log.info("started proxy on: {s}:{d}", .{ address, constants.socks_port });
+    std.log.info("proxy listening on {s}:{d}. replying from both {s} and {s}. serving at most {d} clients.", .{
+        address_v4,
+        constants.socks_port,
+
+        address_v4,
+        address_v6,
+
+        proxy_config.max_clients_count,
+    });
     try socks_proxy.main_loop();
 }

@@ -15,7 +15,7 @@ pub fn ChunkPool(comptime T: type) type {
         /// So a ChunkPool(T).init(allocator, chunks_count = 2, chunk_length = 3) will look like this:
         ///
         /// {{T, T, T}, {T, T, T}}
-        pub fn init(allocator: std.mem.Allocator, chunks_count: u16, chunk_length: u8) std.mem.Allocator.Error!Self {
+        pub fn init(allocator: std.mem.Allocator, chunks_count: u32, chunk_length: u8) std.mem.Allocator.Error!Self {
             assert(chunk_length > 0);
             assert(chunks_count > 0);
             const elements_count: usize = @as(usize, chunk_length) * @as(usize, chunks_count);
